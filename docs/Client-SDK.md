@@ -30,8 +30,14 @@ participate in the mesh VPN:
   (9100 by default) first. When that port gets no response, it sends the
   request once more to the same host on 443, which every server also serves,
   and keeps 443 for that host until 443 gets no response. An HTTP error
-  status is a response and causes no fallback. The endpoint the SDK reports
-  and binds a session to is always the advertised one.
+  status is a response and causes no fallback. A GET is always sent again.
+  A POST is sent again only when the TCP connect or the TLS handshake
+  failed, so no request byte went out. A POST that went out and got no
+  response fails to the caller with HTTP status 0: the server may already
+  have applied it, and no route carries an idempotency key that would let
+  the server drop a repeat. The same rule applies when the SDK fails over
+  to another server in its pool. The endpoint the SDK reports and binds a
+  session to is always the advertised one.
 
 The mesh dataplane is in-process userspace BoringTun plus a smoltcp netstack:
 no kernel module, no TUN device, no elevated privileges, on every platform.

@@ -192,18 +192,32 @@ TEST_F(SdkTransportTest, ConcurrentCallsAndTokenChangesStayConsistent) {
 // that allow only that port out. The SDK dials the advertised port first; a
 // request that gets no response there is sent once more to the fallback
 // port, which the host then keeps until a request there gets no response.
-// Tests cannot bind 443, so the client is given a free port as the fallback
-// (set_fallback_port). The stand-in servers trust the SDK through the CA
-// bundle (set_ca_bundle_path), so the cases run on every platform.
+// A POST is sent again only when no request byte went out (the connect or
+// the TLS handshake failed): the server may have applied one whose answer
+// was lost. Tests cannot bind 443, so the client is given a free port as the
+// fallback (set_fallback_port). The stand-in servers trust the SDK through
+// the CA bundle (set_ca_bundle_path), so the cases run on every platform.
 // ---------------------------------------------------------------------------
 
 namespace {
 
-/// A stand-in public API on one port that counts its TCP connections and
-/// its requests, and answers /api/health with `status`.
+/// Send the status line and headers, then close the connection before the
+/// body. The client gets no response, although the server ran the request.
+void cut_after_headers(httplib::Response& res) {
+    res.set_chunked_content_provider("application/json",
+                                     [](size_t, httplib::DataSink&) { return false; });
+}
+
+/// A stand-in public API on one port that counts its TCP connections, its
+/// GET /api/health requests, and its POST /api/auth/challenge requests.
+/// Each route answers as its `Answer` says: a status, headers and no body,
+/// or headers and a body that never comes until the port stops.
 class StandInPort {
 public:
+    enum class Answer { Ok, Cut, Hold };
+
     bool start(const fs::path& cert, const fs::path& key, int bind_port = 0) {
+        stopping = false;
         server = std::make_unique<httplib::SSLServer>(cert.string().c_str(), key.string().c_str());
         if (!server->is_valid()) return false;
         server->Get("/api/health", [this](const httplib::Request& req, httplib::Response& res) {
@@ -212,8 +226,51 @@ public:
                 connections.insert(req.remote_port);
                 ++requests;
             }
+            if (answer_without_body(health_answer.load(), res)) return;
             res.status = status.load();
             res.set_content(R"({"status":"ok","service":"lemonade-nexus"})", "application/json");
+        });
+        server->Post("/api/auth/challenge",
+                     [this](const httplib::Request& req, httplib::Response& res) {
+            {
+                std::lock_guard lock(mtx);
+                connections.insert(req.remote_port);
+                ++posts;
+            }
+            if (answer_without_body(post_answer.load(), res)) return;
+            res.set_content(R"({"challenge":"c-1"})", "application/json");
+        });
+        server->Get("/api/tier1/authority",
+                    [this](const httplib::Request& req, httplib::Response& res) {
+            const auto page = chain ? chain->page_after(std::stoull(req.get_param_value("have_epoch")))
+                                    : std::nullopt;
+            if (!page) {
+                res.status = 404;
+                return;
+            }
+            const auto bytes = nexus::security::encode_authority_chain_page(*page);
+            res.set_content(nlohmann::json{{"page", nexus::crypto::to_base64(bytes)}}.dump(),
+                            "application/json");
+        });
+        server->Get("/api/servers", [](const httplib::Request&, httplib::Response& res) {
+            res.set_content("[]", "application/json");
+        });
+        server->Get("/api/tier1/proof", [this](const httplib::Request& req, httplib::Response& res) {
+            if (!chain) {
+                res.status = 404;
+                return;
+            }
+            const auto nonce = nexus::crypto::from_hex(req.get_param_value("nonce"));
+            const auto proof = nexus::security::sign_tier1_endpoint_proof(
+                chain->network, nexus::security::EpochId{1}, "localhost",
+                static_cast<uint16_t>(proof_port), nonce, *member);
+            res.set_content(nlohmann::json{{"node_id", nexus::crypto::to_base64(proof.node.bytes)},
+                                           {"epoch", 1},
+                                           {"host", proof.host},
+                                           {"port", proof.port},
+                                           {"signature", nexus::crypto::to_base64(proof.signature)}}
+                                .dump(),
+                            "application/json");
         });
         if (bind_port == 0) {
             port = server->bind_to_any_port("127.0.0.1");
@@ -228,6 +285,7 @@ public:
     }
 
     void stop() {
+        stopping = true;
         if (server) server->stop();
         if (thread.joinable()) thread.join();
         server.reset();
@@ -245,15 +303,55 @@ public:
         return requests;
     }
 
-    int              port{0};
-    std::atomic<int> status{200};
+    int post_count() {
+        std::lock_guard lock(mtx);
+        return posts;
+    }
+
+    int                 port{0};
+    std::atomic<int>    status{200};
+    std::atomic<Answer> health_answer{Answer::Ok};
+    std::atomic<Answer> post_answer{Answer::Ok};
+
+    /// The verified Tier 1 membership this port serves when `chain` is set:
+    /// the authority chain, the member that signs the endpoint proof, and
+    /// the advertised port the proof names (a fallback port signs for the
+    /// advertised one, as the real server does). Set before any request.
+    const tier1_chain_test::Chain*       chain{nullptr};
+    const nexus::crypto::Ed25519Keypair* member{nullptr};
+    int                                  proof_port{0};
 
 private:
+    /// True when `answer` was written as a response the client never
+    /// completes: the headers went out and the body was cut or is held.
+    bool answer_without_body(Answer answer, httplib::Response& res) {
+        switch (answer) {
+        case Answer::Ok:
+            return false;
+        case Answer::Cut:
+            cut_after_headers(res);
+            return true;
+        case Answer::Hold:
+            res.set_chunked_content_provider(
+                "application/json", [this](size_t, httplib::DataSink&) {
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                    while (std::chrono::steady_clock::now() < deadline && !stopping.load()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    return false;
+                });
+            return true;
+        }
+        return false;
+    }
+
     std::unique_ptr<httplib::SSLServer> server;
     std::thread                         thread;
+    std::atomic<bool>                   stopping{false};
     std::mutex                          mtx;
     std::set<int>                       connections;
     int                                 requests{0};
+    int                                 posts{0};
 };
 
 /// A loopback TCP port nothing listens on: a connection to it is refused.
@@ -272,8 +370,11 @@ protected:
     fs::path    key;
     StandInPort advertised;
     StandInPort fallback;
+    nexus::crypto::Ed25519Keypair member;
+    tier1_chain_test::Chain       chain;
 
     void SetUp() override {
+        ASSERT_GE(sodium_init(), 0);
         dir = fs::temp_directory_path() /
               ("nexus_sdk_port_fallback_" +
                std::to_string(::testing::UnitTest::GetInstance()->random_seed()) + "_" +
@@ -283,6 +384,10 @@ protected:
         key  = dir / "key.pem";
         ASSERT_TRUE(make_localhost_cert(cert, key));
         lnsdk::set_ca_bundle_path(cert.string());
+        member = tier1_chain_test::new_identity();
+        std::vector<nexus::crypto::Ed25519Keypair> epoch1 = {member};
+        for (int i = 0; i < 4; ++i) epoch1.push_back(tier1_chain_test::new_identity());
+        chain = tier1_chain_test::Chain::make({epoch1});
         ASSERT_TRUE(fallback.start(cert, key));
     }
 
@@ -296,12 +401,28 @@ protected:
 
     /// A client whose only server is localhost:`advertised_port`, with the
     /// stand-in fallback port in place of 443.
-    lnsdk::LemonadeNexusClient client_for(int advertised_port) {
+    lnsdk::LemonadeNexusClient client_for(int advertised_port, int read_timeout_sec = 10) {
         lnsdk::ServerConfig cfg;
         cfg.servers = {{"localhost", static_cast<uint16_t>(advertised_port), true}};
         cfg.auto_discover = false;
+        cfg.read_timeout_sec = read_timeout_sec;
         lnsdk::LemonadeNexusClient client(cfg);
         client.set_fallback_port(static_cast<uint16_t>(fallback.port));
+        return client;
+    }
+
+    /// client_for(), with the Genesis key pinned and both stand-in ports
+    /// serving the one-member membership whose server is
+    /// localhost:`advertised_port`, so a tree route (every public POST the
+    /// SDK sends) reaches the stand-in.
+    lnsdk::LemonadeNexusClient tier1_client_for(int advertised_port, int read_timeout_sec = 10) {
+        for (auto* stand_in : {&advertised, &fallback}) {
+            stand_in->chain      = &chain;
+            stand_in->member     = &member;
+            stand_in->proof_port = advertised_port;
+        }
+        auto client = client_for(advertised_port, read_timeout_sec);
+        EXPECT_TRUE(client.set_genesis_key(nexus::crypto::to_base64(chain.genesis.public_key)).ok);
         return client;
     }
 };
@@ -384,6 +505,74 @@ TEST_F(SdkPortFallbackTest, AFallbackPortThatStopsAnsweringHandsTheHostBackToIts
     EXPECT_EQ(advertised.connection_count(), 1u);
 }
 
+// The advertised port answered the membership walk and one POST, then went
+// away. The next POST's connect is refused before any request byte goes
+// out, so it is safe to send to the fallback port.
+TEST_F(SdkPortFallbackTest, APostRefusedAtConnectTimeReachesTheFallbackPort) {
+    ASSERT_TRUE(advertised.start(cert, key));
+    auto client = tier1_client_for(advertised.port);
+    auto first = client.issue_passkey_challenge("user");
+    ASSERT_TRUE(first.ok) << first.error;
+    EXPECT_EQ(advertised.post_count(), 1);
+    EXPECT_EQ(fallback.post_count(), 0);
+
+    advertised.stop();
+    auto second = client.issue_passkey_challenge("user");
+    ASSERT_TRUE(second.ok) << second.error;
+    EXPECT_EQ(second.value, "c-1");
+    EXPECT_EQ(fallback.post_count(), 1);
+}
+
+// The advertised port took the POST and ran it, then closed the connection
+// before the body: the server may have applied it, so it goes nowhere else.
+TEST_F(SdkPortFallbackTest, APostWhoseAnswerIsLostIsNotSentToTheFallbackPort) {
+    ASSERT_TRUE(advertised.start(cert, key));
+    advertised.post_answer = StandInPort::Answer::Cut;
+    auto client = tier1_client_for(advertised.port);
+
+    auto r = client.issue_passkey_challenge("user");
+    EXPECT_FALSE(r.ok);
+    EXPECT_EQ(r.http_status, 0);
+    EXPECT_EQ(advertised.post_count(), 1);
+    EXPECT_EQ(fallback.post_count(), 0);
+    EXPECT_EQ(fallback.connection_count(), 0u);
+
+    // The host stays on its advertised port.
+    advertised.post_answer = StandInPort::Answer::Ok;
+    auto again = client.issue_passkey_challenge("user");
+    ASSERT_TRUE(again.ok) << again.error;
+    EXPECT_EQ(advertised.post_count(), 2);
+    EXPECT_EQ(fallback.post_count(), 0);
+}
+
+// The advertised port took the POST and never finished the answer: the read
+// times out after the request went out, which is no license to repeat it.
+TEST_F(SdkPortFallbackTest, APostThatTimesOutAfterItWentOutIsNotSentToTheFallbackPort) {
+    ASSERT_TRUE(advertised.start(cert, key));
+    advertised.post_answer = StandInPort::Answer::Hold;
+    auto client = tier1_client_for(advertised.port, /*read_timeout_sec=*/1);
+
+    auto r = client.issue_passkey_challenge("user");
+    EXPECT_FALSE(r.ok);
+    EXPECT_EQ(r.http_status, 0);
+    EXPECT_EQ(advertised.post_count(), 1);
+    EXPECT_EQ(fallback.post_count(), 0);
+    EXPECT_EQ(fallback.connection_count(), 0u);
+}
+
+// A GET has no side effect: one whose answer is lost on the advertised port
+// is still sent to the fallback port, as before.
+TEST_F(SdkPortFallbackTest, AGetWhoseAnswerIsLostIsStillSentToTheFallbackPort) {
+    ASSERT_TRUE(advertised.start(cert, key));
+    advertised.health_answer = StandInPort::Answer::Cut;
+    auto client = client_for(advertised.port);
+
+    auto r = client.check_health();
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(advertised.request_count(), 1);
+    EXPECT_EQ(fallback.request_count(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // Private API over the mesh.
 //
@@ -401,13 +590,6 @@ constexpr uint16_t    kPrivPort = 9101;
 
 /// The stand-in server's answer to one private request.
 enum class Reply { Ok, Reject, CutAfterHeaders, HoldBody };
-
-/// Send the status line and headers, then close the connection before the
-/// body. The client gets no response, although the server ran the request.
-void cut_after_headers(httplib::Response& res) {
-    res.set_chunked_content_provider("application/json",
-                                     [](size_t, httplib::DataSink&) { return false; });
-}
 
 /// A UDP socket that counts the datagrams it receives: a listed endpoint
 /// where nobody answers.

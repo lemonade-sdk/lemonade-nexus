@@ -32,7 +32,9 @@ Notes:
 - **`443` is an alias of `9100`.** Map it to `9100` with the firewall or
   NAT; the server does not bind it. The SDK dials a server's advertised
   port first. When that port gets no response, it dials the same host on
-  `443` and keeps `443` for that host until `443` gets no response.
+  `443` and keeps `443` for that host until `443` gets no response. A POST
+  that went out and got no response is not dialed again, because the
+  server may have applied it; see [Client SDK](Client-SDK).
 - **Hole punching shares `51940`.** There is no separate hole-punch port;
   an older `51941` rule is not required and does nothing on the current
   server.
