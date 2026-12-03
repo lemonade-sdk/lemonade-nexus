@@ -539,7 +539,27 @@ HotStuffService::receive_timeout(const TimeoutVote& vote) {
     if (vote.network_id != config_.network_id) return ConsensusFailure::NetworkMismatch;
     if (vote.epoch != config_.epoch) return ConsensusFailure::EpochMismatch;
 
-    if (const auto bound = view_window_failure(vote.view)) return *bound;
+    if (const auto bound = view_window_failure(vote.view)) {
+        // A timeout beyond the window still shows where the committee is. If
+        // the members' views are further apart than the window after a
+        // restart, every timeout between them fails this check, so
+        // synchronize_view never sees them and no certificate forms. Record
+        // the view only after the signature verifies, and verify only when
+        // the view raises that member's record, so a re-sent timeout costs
+        // no signature work. The vote is still refused and counts toward no
+        // certificate.
+        if (*bound == ConsensusFailure::ViewTooFar) {
+            const auto key = config_.vote_keys.find(vote.voter);
+            const auto known = far_timeout_views_.find(vote.voter);
+            if (key != config_.vote_keys.end() &&
+                (known == far_timeout_views_.end() || known->second < vote.view) &&
+                verify_digest(key->second, timeout_vote_signing_digest(vote), vote.signature)) {
+                far_timeout_views_[vote.voter] = vote.view;
+                synchronize_view();
+            }
+        }
+        return *bound;
+    }
 
     const auto key = config_.vote_keys.find(vote.voter);
     if (key == config_.vote_keys.end()) return ConsensusFailure::UnknownSigner;
@@ -593,6 +613,12 @@ void HotStuffService::synchronize_view() {
         for (const auto& [node, timeout] : entry->second) {
             highest[node] = entry->first;  // ascending, so the last write is the highest
         }
+    }
+    // Members known only from timeouts beyond the window count the same way.
+    for (const auto& [node, view] : far_timeout_views_) {
+        if (view <= current_view_) continue;
+        const auto seen = highest.find(node);
+        if (seen == highest.end() || seen->second < view) highest[node] = view;
     }
     if (highest.size() < witnesses) return;
     std::vector<View> views;
