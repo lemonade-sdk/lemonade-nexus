@@ -293,6 +293,16 @@ add_nexus_test(test_security_attestation
     security/attestation/release_bundle.cpp
     security/attestation/activation_delegation.cpp
     security/attestation/tier1_path.cpp)
+# A reboot of the attested server, end to end in the verifier. The evidence
+# chain is compiled into this executable a second time, with the two checks that
+# need AMD's own keys replaced by the test's; the library keeps the real ones.
+set(_reboot_evidence_src
+    ${CMAKE_SOURCE_DIR}/projects/LemonadeNexus/src/Security/EvidenceSnpSvsmVtpm.cpp)
+add_nexus_test(test_security_reboot
+    security/attestation/reboot_recovery.cpp
+    ${_reboot_evidence_src})
+set_source_files_properties(${_reboot_evidence_src} PROPERTIES COMPILE_DEFINITIONS
+    "verify_snp_signature=reboot_test_verify_snp_signature;verify_snp_revocation=reboot_test_verify_snp_revocation")
 # providers.cpp runs the substitution negatives against the captured SNP blob.
 target_link_libraries(test_security_attestation PRIVATE LemonadeNexusAttestdCore)
 target_compile_definitions(test_security_attestation PRIVATE

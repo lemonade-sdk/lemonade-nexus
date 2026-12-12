@@ -234,6 +234,15 @@ AttestationVerdict AttestationService::receive_evidence(const AttestationEvidenc
         (void)activations_.remove(network_id_, challenge.node_id, challenge.incarnation,
                                   challenge.profile_id);
     }
+    if (!verdict.passed && challenge.ima_mode == ImaEvidenceMode::Resume &&
+        verdict.claims.node_identity_binding_valid) {
+        // A reboot starts a new log that can never continue the checkpoint, so
+        // the next challenge asks for the whole log. That proves more than a
+        // resumed one: every event since boot, against the same pins. Only an
+        // answer the subject signed for this challenge can cause it.
+        (void)checkpoints_.remove(network_id_, challenge.node_id, challenge.incarnation,
+                                  challenge.profile_id);
+    }
     if (verdict.passed && activation) {
         const auto* svsm = std::get_if<SnpSvsmVtpmEvidence>(&evidence.platform);
         // The provider already replayed the transferred log once; the next

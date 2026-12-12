@@ -92,6 +92,9 @@ public:
                                             IncarnationId incarnation,
                                             AttestationProfileId profile_id) const;
     [[nodiscard]] bool store(AttestationCheckpoint checkpoint);
+    /// Drops one checkpoint, so the next challenge asks for the whole log.
+    bool remove(const NetworkId& network_id, const NodeId& node_id, IncarnationId incarnation,
+                AttestationProfileId profile_id);
     [[nodiscard]] const std::filesystem::path& directory() const { return directory_; }
 
 private:

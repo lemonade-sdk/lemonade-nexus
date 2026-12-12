@@ -384,6 +384,23 @@ bool AttestationCheckpointStore::store(AttestationCheckpoint checkpoint) {
                         constants::kMaxAttestationCheckpoints, encode_checkpoint);
 }
 
+bool AttestationCheckpointStore::remove(const NetworkId& network_id, const NodeId& node_id,
+                                        IncarnationId incarnation,
+                                        AttestationProfileId profile_id) {
+    auto loaded = load_records<AttestationCheckpoint>(
+        directory_ / "ima-checkpoints.json", "ima-checkpoints",
+        constants::kMaxAttestationCheckpoints, decode_checkpoint);
+    auto* records = std::get_if<std::vector<AttestationCheckpoint>>(&loaded);
+    if (!records) return false;
+    const auto removed = std::erase_if(*records, [&](const auto& c) {
+        return c.network_id == network_id && c.node_id == node_id &&
+               c.incarnation == incarnation && c.profile_id == profile_id;
+    });
+    return removed != 0 &&
+           save_records(directory_ / "ima-checkpoints.json", "ima-checkpoints", *records,
+                        constants::kMaxAttestationCheckpoints, encode_checkpoint);
+}
+
 SvsmActivationStore::SvsmActivationStore(std::filesystem::path directory)
     : directory_(std::move(directory)) {}
 

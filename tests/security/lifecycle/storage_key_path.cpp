@@ -201,7 +201,8 @@ protected:
                                                          storage_round_++, challenge.incarnation);
             verdict.purpose = challenge.purpose;
             verdict.context_digest = challenge.context_digest;
-            if (refuse_attestation.contains(challenge.node_id)) {
+            if (refuse_attestation.contains(challenge.node_id) ||
+                (accepting_holders && !accepting_holders->contains(challenger))) {
                 verdict.passed = false;
                 verdict.failure = AttestationFailure::SnpInvalid;
                 verdict.claims = VerifiedPlatformClaims{};
@@ -422,6 +423,8 @@ protected:
     };
     std::vector<StorageUnlockRequestMsg> captured_requests;
     std::set<NodeId> refuse_attestation;
+    /// When set, only these holders accept an unlock attestation.
+    std::optional<std::set<NodeId>> accepting_holders;
     uint64_t wall_offset_ms = 0;
     uint8_t storage_round_ = 0x80;
 };
@@ -1145,6 +1148,150 @@ TEST_F(StorageKeyPath, TheOldKeyStopsUnwrappingAtTheHardCap) {
     storage(founders[1]).on_message(away->router->compose(
         SecurityMessageKind::StorageUnlockRequest, request, request.epoch));
     EXPECT_EQ(storage(founders[1]).drops(StorageDrop::UnknownPlan), refused + 1);
+}
+
+// Every server restarts while no holder accepts an attestation, after rewraps
+// had been failing for longer than the hard cap. Six holders, threshold 4; the
+// sixth is outside Tier 1. `late` still has a wrap on the retiring S, the other
+// five name an S that ended and had their live wrap only in data-key.next.json.
+class StorageKeyMeltdown : public StorageKeyPath {
+protected:
+    void melt_down() {
+        std::vector<Node*> pool = founders;
+        pool.push_back(reserves[0]);
+        create_key(pool);
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        ASSERT_EQ(current_plan().holders.size(), 6u);
+        ASSERT_EQ(current_plan().threshold, 4);
+        ASSERT_EQ(members.size(), 5u);
+        late = members.back();
+        for (Node* node : pool) {
+            if (std::find(members.begin(), members.end(), node) == members.end()) outside = node;
+            if (node != late) stuck.push_back(node);
+        }
+        ASSERT_NE(outside, nullptr);
+        ASSERT_EQ(stuck.size(), 5u);
+        for (Node* node : pool) keys[node->id] = data_key_bytes(node);
+
+        for (Node* node : stuck) refuse_attestation.insert(node->id);
+        const Digest first = storage(late).chain().current_digest;
+        wall_offset_ms += kDayMs;
+        ASSERT_TRUE(run_until_rotated_from(first));
+        retiring = storage(late).chain().current_digest;
+        const auto retiring_key = current_plan().storage_public_key;
+        ASSERT_TRUE(run_storage_until(
+            [&] { return storage(late).data_keys().wrapped_to() == retiring_key; }));
+
+        refuse_attestation.insert(late->id);
+        wall_offset_ms += constants::kStorageRetiringCapMs;
+        ASSERT_TRUE(run_until_rotated_from(retiring));
+        current_key = current_plan().storage_public_key;
+        ASSERT_TRUE(run_storage_until([&] {
+            return std::all_of(pool.begin(), pool.end(), [&](Node* node) {
+                const auto& claims = storage(late).chain().wrap_claims;
+                const auto claim = claims.find(node->id);
+                return storage(node).data_keys().staged_to() == current_key &&
+                       claim != claims.end() &&
+                       claim->second.wraps.back().storage_public_key == current_key;
+            });
+        }));
+        for (Node* node : stuck)
+            staged[node->id] = raw_file(node->dir / "storage" / "data-key.next.json");
+
+        for (Node* node : pool) build_storage(*node);
+        settle();
+        for (Node* node : pool)
+            ASSERT_EQ(storage(node).data_keys().state(), DataKeyState::Locked);
+        ASSERT_EQ(storage(late).data_keys().wrapped_to(), retiring_key);
+        ASSERT_EQ(holding_retiring(), 6u);
+    }
+
+    std::size_t holding_retiring() {
+        std::size_t held = storage(late).holds_share(retiring) ? 1 : 0;
+        for (Node* node : stuck) held += storage(node).holds_share(retiring) ? 1 : 0;
+        return held;
+    }
+
+    Node* late{nullptr};
+    Node* outside{nullptr};
+    std::vector<Node*> stuck;
+    Digest retiring{};
+    StoragePointBytes current_key{};
+    std::map<NodeId, std::vector<uint8_t>> keys;
+    std::map<NodeId, std::string> staged;
+};
+
+TEST_F(StorageKeyMeltdown, ThreeAcceptingHoldersFreeTheRetiringKeyAndTheStagedWrapsTheRest) {
+    melt_down();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    refuse_attestation.clear();
+
+    // Two holders and its own share: one short.
+    std::vector<Node*> voters;
+    for (Node* node : stuck)
+        if (node != outside) voters.push_back(node);
+    accepting_holders = std::set<NodeId>{outside->id, voters[0]->id};
+    for (int i = 0; i < 400; ++i) storage_step();
+    EXPECT_EQ(storage(late).data_keys().state(), DataKeyState::Locked);
+
+    accepting_holders->insert(voters[1]->id);
+    ASSERT_TRUE(run_storage_until([&] {
+        const auto& late_keys = storage(late).data_keys();
+        return late_keys.state() == DataKeyState::Unlocked &&
+               late_keys.wrapped_to() == current_key && !late_keys.staged_to().has_value();
+    }));
+    EXPECT_EQ(data_key_bytes(late), keys.at(late->id));
+    for (Node* node : stuck)
+        EXPECT_EQ(storage(node).data_keys().state(), DataKeyState::Locked);
+
+    // The staged wrap is the live one: put back as data-key.json it opens the
+    // same data key, also after the rotation that was overdue. A server that is
+    // itself one of the three needs a fourth that accepts.
+    accepting_holders->insert(voters[2]->id);
+    for (Node* node : {voters[2], voters[3], voters[0], voters[1], outside}) {
+        write_file(node->dir / "storage" / "data-key.json", staged.at(node->id));
+        build_storage(*node);
+        ASSERT_TRUE(run_storage_until([&] {
+            return storage(node).data_keys().state() == DataKeyState::Unlocked;
+        })) << "server " << (node == outside ? "outside Tier 1" : "in Tier 1");
+        EXPECT_EQ(data_key_bytes(node), keys.at(node->id));
+    }
+}
+
+TEST_F(StorageKeyMeltdown, WithoutAQuorumTheRetiringSharesOutliveTheCap) {
+    melt_down();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    std::vector<Node*> voters;
+    for (Node* node : stuck)
+        if (node != outside) voters.push_back(node);
+
+    // Two of five voters stop before the cap: no block, no new block time.
+    mesh.offline.insert(voters[2]->id);
+    mesh.offline.insert(voters[3]->id);
+    wall_offset_ms += constants::kStorageRetiringCapMs + kDayMs;
+    for (int i = 0; i < 1500; ++i) storage_step();
+    EXPECT_EQ(holding_retiring(), 6u);
+    EXPECT_EQ(storage(late).chain().retiring_digest, retiring);
+
+    // The three holders still up can free the late server even now.
+    refuse_attestation.clear();
+    ASSERT_TRUE(run_storage_until([&] {
+        return storage(late).data_keys().state() == DataKeyState::Unlocked;
+    }));
+    EXPECT_EQ(data_key_bytes(late), keys.at(late->id));
+}
+
+TEST_F(StorageKeyMeltdown, WithAQuorumTheCapEndsTheRetiringShares) {
+    melt_down();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    // One voter less still votes.
+    for (Node* node : stuck) {
+        if (node == outside) continue;
+        mesh.offline.insert(node->id);
+        break;
+    }
+    wall_offset_ms += constants::kStorageRetiringCapMs + kDayMs;
+    ASSERT_TRUE(run_storage_until([&] { return !storage(late).holds_share(retiring); }));
 }
 
 TEST_F(StorageKeyPath, ARewrapReplacesTheStoredKeyOnlyAfterTheNewHoldersReproduceIt) {
