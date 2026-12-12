@@ -1469,7 +1469,20 @@ void SecurityDriver::run_epoch_cadence(uint64_t now_ms) {
     // Selection now waits on two commitments in order: the finalized
     // eligibility state, then the finalized plan derived from it. Both travel
     // through maybe_propose; nothing here prepares anything locally.
+    maybe_readmit_excluded(now_ms);
     note_boundary_hold();
+}
+
+void SecurityDriver::maybe_readmit_excluded(uint64_t now_ms) {
+    if (boundary_failed_.empty() || plan_.has_value() ||
+        now_ms - boundary_abandoned_ms_ < constants::kBoundaryRecoverySeconds * 1000) {
+        return;
+    }
+    spdlog::info("[security] no replacement plan for {} seconds after this boundary excluded {} "
+                 "node(s); they are eligible again",
+                 constants::kBoundaryRecoverySeconds, boundary_failed_.size());
+    boundary_failed_.clear();
+    hold_logged_epoch_.reset();
 }
 
 void SecurityDriver::note_boundary_hold() {
@@ -1745,7 +1758,7 @@ std::optional<NextEpochPlan> SecurityDriver::derive_plan() const {
     return plan;
 }
 
-std::optional<CandidateReadiness> SecurityDriver::derive_readiness() const {
+std::optional<CandidateReadiness> SecurityDriver::derive_readiness(bool require_fresh) const {
     const EpochManager* epochs = runtime_.epochs();
     if (epochs == nullptr || !plan_.has_value() || epochs->transition() == nullptr ||
         epochs->transition()->phase != EpochTransitionPhase::GeneratingAuthorityKey) {
@@ -1781,7 +1794,8 @@ std::optional<CandidateReadiness> SecurityDriver::derive_readiness() const {
         // set is not proposable until re-attestation renews it.
         const auto seen = final_verdict_ms_.find(node);
         if (seen == final_verdict_ms_.end() ||
-            now_ms_ - seen->second > constants::kFinalAttestMaxAgeSeconds * 1000) {
+            (require_fresh &&
+             now_ms_ - seen->second > constants::kFinalAttestMaxAgeSeconds * 1000)) {
             return std::nullopt;
         }
         // A selected node from outside the current epoch must have proved it
@@ -2152,10 +2166,15 @@ void SecurityDriver::on_commits(const std::vector<ConsensusCommit>& commits) {
             on_plan_committed(commit);
             continue;
         }
-        const Digest readiness = pending_readiness_digest();
-        if (readiness != Digest{} && commit.transitions_digest == readiness) {
-            on_readiness_committed(commit);
-            continue;
+        if (!readiness_.has_value()) {
+            // The quorum verified fresh proofs when it voted. This node's own
+            // may have passed the age since; the set is final all the same.
+            const auto readiness = derive_readiness(false);
+            if (readiness.has_value() &&
+                commit.transitions_digest == candidate_readiness_digest(*readiness)) {
+                on_readiness_committed(commit);
+                continue;
+            }
         }
         const Digest handoff = pending_handoff_digest();
         if (handoff != Digest{} && commit.transitions_digest == handoff) {
@@ -2312,7 +2331,7 @@ void SecurityDriver::maybe_renew_final_attestation() {
 }
 
 void SecurityDriver::on_readiness_committed(const ConsensusCommit& commit) {
-    auto readiness = derive_readiness();
+    auto readiness = derive_readiness(false);
     if (!readiness.has_value()) {
         return;
     }
@@ -2335,6 +2354,7 @@ void SecurityDriver::broadcast_proof(SecurityMessageKind kind, SecurityBody body
 
 void SecurityDriver::abandon_boundary(const char* reason) {
     spdlog::info("[security] boundary abandoned: {}", reason);
+    boundary_abandoned_ms_ = now_ms_;
     dkg_outbox_.reset();
     plan_.reset();
     readiness_.reset();

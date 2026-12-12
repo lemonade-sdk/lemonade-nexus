@@ -743,6 +743,87 @@ TEST_F(MultiEpochMesh, AStalledBoundaryRenewsItsFinalAttestation) {
     }
 }
 
+// Five servers, five seats. A member silent in the ceremony leaves a pool that
+// cannot fill the epoch, and the members disagree about who was silent. The
+// exclusions end after the recovery window, so every member derives the same
+// plan again. They used to last until an activation that could not come.
+TEST_F(MultiEpochMesh, AHeldBoundaryRunsAgainAfterTheRecoveryWindow) {
+    bootstrap();
+    run_until_committed(1);
+
+    const std::vector<Node*> members(founders.begin(), founders.end());
+    observe(members, members, 1);
+    run_to_plan(members);
+    const auto selected = selected_nodes(*members.front());
+    ASSERT_EQ(selected.size(), 5u);
+    wait_for_keys(members, selected, 2);
+
+    const NodeId silent = members[2]->id;
+    mesh.drop_if = [silent](const Queued& item, const SecurityMessage& message) {
+        return item.from == silent && message.kind == SecurityMessageKind::DkgBroadcast;
+    };
+    final_attest_subjects(9, selected, members);
+    const std::size_t ready_before = mesh.captured_readiness.size();
+    for (int i = 0; i < 900 && mesh.captured_readiness.size() == ready_before; ++i) {
+        step(1, members);
+    }
+    ASSERT_GT(mesh.captured_readiness.size(), ready_before);
+    mesh.now_ms += (constants::kDkgStallSeconds + 5) * 1000;
+    const std::size_t plans = mesh.captured_plans.size();
+    for (int i = 0; i < 300; ++i) step(1, members);
+    EXPECT_EQ(mesh.captured_plans.size(), plans) << "a pool of four must not fill five seats";
+
+    mesh.drop_if = nullptr;
+    mesh.now_ms += 2 * constants::kDkgStallSeconds * 1000;
+    for (int i = 0; i < 900 && mesh.captured_plans.size() == plans; ++i) step(1, members);
+    ASSERT_GT(mesh.captured_plans.size(), plans) << "the boundary stayed held";
+    const auto again = selected_nodes(*members.front());
+    EXPECT_EQ(again.size(), 5u);
+    wait_for_keys(members, again, 2);
+    final_attest_subjects(11, again, members);
+    run_to_activation(members, again, 2);
+    for (Node* member : members) EXPECT_EQ(member->driver->current_epoch(), 2u);
+}
+
+// A member whose own verdicts pass the freshness age just before the readiness
+// set commits did not vote for it, but it recognizes what the quorum committed
+// and joins the ceremony.
+TEST_F(MultiEpochMesh, AMemberWithAgedVerdictsJoinsTheReadinessTheQuorumCommitted) {
+    bootstrap();
+    run_until_committed(1);
+
+    const std::vector<Node*> members(founders.begin(), founders.end());
+    observe(members, members, 1);
+    run_to_plan(members);
+    const auto selected = selected_nodes(*members.front());
+    ASSERT_EQ(selected.size(), 5u);
+    wait_for_keys(members, selected, 2);
+
+    Node* aged = members[2];
+    std::vector<Node*> others;
+    for (Node* member : members) {
+        if (member != aged) others.push_back(member);
+    }
+    final_attest_subjects(9, selected, {aged});
+    mesh.now_ms += (constants::kFinalAttestMaxAgeSeconds + 1) * 1000;
+    step(1, members);
+    const std::size_t ready_before = mesh.captured_readiness.size();
+    final_attest_subjects(10, selected, others);
+    for (int i = 0; i < 900 && mesh.captured_readiness.size() == ready_before; ++i) {
+        step(1, members);
+    }
+    ASSERT_GT(mesh.captured_readiness.size(), ready_before);
+    step(20, members);
+    EXPECT_EQ(aged->driver->current_epoch(), others.front()->driver->current_epoch());
+    if (others.front()->driver->current_epoch() == 1u) {
+        EXPECT_NE(aged->runtime->authority().dkg(), nullptr) << "it missed the ceremony";
+    }
+
+    run_to_activation(members, selected, 2);
+    for (Node* member : members) EXPECT_EQ(member->driver->current_epoch(), 2u);
+    EXPECT_EQ(latest_plan().attempt, 0u) << "the attempt was replaced";
+}
+
 // A boundary that outlives a whole target epoch still recovers: the truant
 // candidate exhausts its attempt's bounded final-attestation budget, the
 // attempt fails deterministically, the old epoch stays authoritative, and

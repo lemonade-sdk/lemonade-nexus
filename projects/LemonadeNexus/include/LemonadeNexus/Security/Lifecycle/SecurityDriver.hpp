@@ -406,10 +406,18 @@ private:
     /// pool unable to fill the Tier 1 target, the state in which no plan is
     /// proposed and the epoch holds. Visibility only; it changes nothing.
     void note_boundary_hold();
+    /// Ends this boundary's exclusions once no plan followed the last abandoned
+    /// attempt for kBoundaryRecoverySeconds. Members that observed different
+    /// silences, or a pool the exclusions left too small, then derive one plan
+    /// again. Liveness only: attestation and the quorum decide as before.
+    void maybe_readmit_excluded(uint64_t now_ms);
     void attest_self_for(EpochId epoch, const Digest& context);
     [[nodiscard]] bool eligibility_verdict_ok(const AttestationVerdict& verdict) const;
     [[nodiscard]] std::optional<NextEpochPlan> derive_plan() const;
-    [[nodiscard]] std::optional<CandidateReadiness> derive_readiness() const;
+    /// `require_fresh` holds for a set this node proposes or votes for. A set
+    /// the quorum already committed is recognized without it.
+    [[nodiscard]] std::optional<CandidateReadiness> derive_readiness(
+        bool require_fresh = true) const;
     [[nodiscard]] std::optional<EpochHandoff> derive_handoff() const;
     void on_plan_committed(const ConsensusCommit& commit);
     void on_readiness_committed(const ConsensusCommit& commit);
@@ -574,11 +582,14 @@ private:
     // Member-side boundary pipeline. The committed plan, the freshness clock
     // for final verdicts, the state-ready set, and the finalized readiness
     // reset at activation or abandonment. The attempt counter and the failed
-    // set span every attempt of one boundary and reset at activation only.
+    // set span the attempts of one boundary. Both reset at activation; the failed
+    // set also resets when the boundary stays without a plan.
     std::optional<NextEpochPlan> plan_;
     CommitProof plan_proof_;
     uint32_t plans_committed_ = 0;
     std::set<NodeId> boundary_failed_;
+    /// When this node last abandoned an attempt of this boundary.
+    uint64_t boundary_abandoned_ms_ = 0;
     /// The epoch whose boundary hold note_boundary_hold already logged.
     std::optional<EpochId> hold_logged_epoch_;
     std::map<NodeId, uint64_t> final_verdict_ms_;

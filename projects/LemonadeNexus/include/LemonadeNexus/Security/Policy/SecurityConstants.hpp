@@ -115,6 +115,11 @@ inline constexpr uint64_t kFinalAttestMaxAgeSeconds = 300;
 // timeouts at the pacemaker's maximum backoff can never masquerade as one.
 inline constexpr uint64_t kDkgStallSeconds = 300;
 
+// How long a boundary that excluded silent members may stay without a plan
+// before they are eligible again. Two stall windows: every member's own window
+// for the failed attempt has ended by then, so all of them derive one plan.
+inline constexpr uint64_t kBoundaryRecoverySeconds = 2 * kDkgStallSeconds;
+
 // Tier 1 attestation is expensive; the budget binds to node identity and
 // epoch, never to an IP address (architecture 24). Initial value; a tuning
 // item.

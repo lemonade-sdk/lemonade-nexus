@@ -1156,7 +1156,9 @@ TEST_F(StorageKeyPath, TheOldKeyStopsUnwrappingAtTheHardCap) {
 // five name an S that ended and had their live wrap only in data-key.next.json.
 class StorageKeyMeltdown : public StorageKeyPath {
 protected:
-    void melt_down() {
+    /// `staged_files_lost` leaves the state of a release that deleted every
+    /// staged data key at start.
+    void melt_down(bool staged_files_lost = false) {
         std::vector<Node*> pool = founders;
         pool.push_back(reserves[0]);
         create_key(pool);
@@ -1198,7 +1200,11 @@ protected:
         for (Node* node : stuck)
             staged[node->id] = raw_file(node->dir / "storage" / "data-key.next.json");
 
-        for (Node* node : pool) build_storage(*node);
+        for (Node* node : pool) {
+            if (staged_files_lost)
+                std::filesystem::remove(node->dir / "storage" / "data-key.next.json");
+            build_storage(*node);
+        }
         settle();
         for (Node* node : pool)
             ASSERT_EQ(storage(node).data_keys().state(), DataKeyState::Locked);
@@ -1222,7 +1228,7 @@ protected:
 };
 
 TEST_F(StorageKeyMeltdown, ThreeAcceptingHoldersFreeTheRetiringKeyAndTheStagedWrapsTheRest) {
-    melt_down();
+    melt_down(true);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     refuse_attestation.clear();
 
@@ -1255,6 +1261,50 @@ TEST_F(StorageKeyMeltdown, ThreeAcceptingHoldersFreeTheRetiringKeyAndTheStagedWr
             return storage(node).data_keys().state() == DataKeyState::Unlocked;
         })) << "server " << (node == outside ? "outside Tier 1" : "in Tier 1");
         EXPECT_EQ(data_key_bytes(node), keys.at(node->id));
+    }
+}
+
+TEST_F(StorageKeyMeltdown, EveryServerRecoversByItselfOnceAttestationPasses) {
+    melt_down();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    refuse_attestation.clear();
+    std::vector<Node*> all = stuck;
+    all.push_back(late);
+    ASSERT_TRUE(run_storage_until([&] {
+        return std::all_of(all.begin(), all.end(), [&](Node* node) {
+            return storage(node).data_keys().state() == DataKeyState::Unlocked;
+        });
+    }));
+    // The daily rotation goes on, and every rewrap commits.
+    const auto recovered = storage(late).chain().current_digest;
+    wall_offset_ms += kDayMs;
+    ASSERT_TRUE(run_until_rotated_from(recovered));
+    ASSERT_TRUE(run_storage_until([&] {
+        return std::all_of(all.begin(), all.end(), [&](Node* node) {
+            const auto& data = storage(node).data_keys();
+            return data.wrapped_to() == current_plan().storage_public_key &&
+                   !data.staged_to().has_value();
+        });
+    }));
+    for (Node* node : all) {
+        EXPECT_EQ(data_key_bytes(node), keys.at(node->id));
+        EXPECT_FALSE(std::filesystem::exists(node->dir / "storage" / "data-key.next.json"));
+    }
+}
+
+// The staged file opens nothing without the holders, and a server whose
+// attestation they refuse stays locked however often it restarts.
+TEST_F(StorageKeyMeltdown, ARefusedServerStaysLockedAndKeepsItsStagedWrap) {
+    melt_down();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    refuse_attestation = {stuck.front()->id};
+    for (int restart = 0; restart < 3; ++restart) {
+        build_storage(*stuck.front());
+        for (int i = 0; i < 200; ++i) storage_step();
+        EXPECT_EQ(storage(stuck.front()).data_keys().state(), DataKeyState::Locked);
+        EXPECT_FALSE(storage(stuck.front()).data_keys().data_key().has_value());
+        EXPECT_EQ(raw_file(stuck.front()->dir / "storage" / "data-key.next.json"),
+                  staged.at(stuck.front()->id));
     }
 }
 
@@ -1318,11 +1368,11 @@ TEST_F(StorageKeyPath, ARewrapReplacesTheStoredKeyOnlyAfterTheNewHoldersReproduc
     EXPECT_TRUE(std::filesystem::exists(next_file));
     EXPECT_EQ(data_key_bytes(server), key);
 
-    // A crash between the rewrap and its verification: the staged file is
-    // discarded, and the stored key still names the old S.
+    // A crash between the rewrap and its verification: the stored key still
+    // names the old S, and the staged file stays in case that S ends first.
     build_storage(*server);
     storage_step();
-    EXPECT_FALSE(std::filesystem::exists(next_file));
+    EXPECT_TRUE(std::filesystem::exists(next_file));
     EXPECT_EQ(storage(server).data_keys().wrapped_to(), first_key);
     for (int i = 0; i < 100; ++i) storage_step();
     EXPECT_EQ(storage(server).data_keys().state(), DataKeyState::Locked);
@@ -1852,6 +1902,24 @@ TEST_F(StorageKeyPath, ARollingRestartThatLostTheCurrentPlanKeepsEveryShareAndSt
         EXPECT_NE(storage(node).data_keys().state(), DataKeyState::Unlocked);
     }
     EXPECT_EQ(storage(behind).chain().current_digest, before);
+}
+
+// The epoch of the last boundary refresh is part of the rotation every voter
+// derives. A server that forgot it on restart refused the rotation of the
+// others, and theirs refused its own.
+TEST_F(StorageKeyPath, ADueRotationCommitsAfterSomeVotersRestarted) {
+    create_key(founders);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    const Digest before = refresh_at_next_boundary();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+    for (Node* voter : {founders[0], founders[1]}) build_storage(*voter);
+    settle();
+    wall_offset_ms += kDayMs;
+    EXPECT_TRUE(run_until_rotated_from(before));
+    for (Node* founder : founders) {
+        EXPECT_EQ(storage(founder).chain().last_boundary_epoch, EpochId{3});
+    }
 }
 
 // A proof rebuilt from a peer's certified chain is candidate data: it is kept

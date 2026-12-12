@@ -1011,6 +1011,9 @@ void StorageKeyService::persist_records() {
         }
         document["unproven"] = std::move(unproven);
     }
+    // The selection that set it is not kept, and every voter derives the next
+    // rotation from it.
+    document["boundary_epoch"] = chain_.last_boundary_epoch.underlying();
     // The epoch chain these records belong to (see bind_chain()).
     if (const auto& chain = chain_identity_.has_value() ? chain_identity_ : stored_chain_) {
         document["chain"] = crypto::to_hex(*chain);
@@ -1048,6 +1051,12 @@ bool StorageKeyService::load_records() {
         }
         std::copy(bytes.begin(), bytes.end(), chain.begin());
         stored_chain_ = chain;
+    }
+    if (document.contains("boundary_epoch")) {
+        if (!document["boundary_epoch"].is_number_unsigned()) {
+            return false;
+        }
+        chain_.last_boundary_epoch = EpochId{document["boundary_epoch"].get<uint64_t>()};
     }
     struct Stored {
         StorageRecord record;
