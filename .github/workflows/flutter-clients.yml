@@ -204,7 +204,8 @@ jobs:
           key: pub-${{ runner.os }}-${{ hashFiles('apps/LemonadeNexusClient/pubspec.lock') }}
           restore-keys: pub-${{ runner.os }}-
 
-      - uses: subosito/flutter-action@v2
+      # The Windows runner has no unzip any more; this commit reads the archive with tar.exe.
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
 
