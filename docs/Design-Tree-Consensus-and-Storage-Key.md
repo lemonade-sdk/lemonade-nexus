@@ -327,9 +327,16 @@ is withdrawn.
 - A server that cannot verify an entry stops applying and keeps serving the
   last verified state. It never applies unverified data.
 - A server that is not a Tier 1 member runs no tree log, takes no replicated
-  entry, and keeps no tree file. A server that leaves Tier 1 deletes its tree
-  copy (best-effort overwrite) once finalized state shows that its last epoch
-  ended. See [Architecture](Architecture#the-tree-on-tier-1-only).
+  entry, and keeps no tree file, with two exceptions at an epoch change:
+  - A server that the finalized plan seats next copies the log before its
+    epoch begins. It serves nothing, and it claims readiness
+    (`CandidateStateReady`) only with the whole log, so every member can vote
+    for tree blocks from the first block of the epoch. Without a copy in time
+    the attempt is replaced without it.
+  - A server that leaves Tier 1 closes its tree at once. It deletes the files
+    (best-effort overwrite) when a consensus quorum of current members
+    reports a log at least as long as its own.
+  See [Architecture](Architecture#the-tree-on-tier-1-only).
 
 Phase 3 implementation:
 
@@ -337,8 +344,15 @@ Phase 3 implementation:
   (`tree-log`) in an `OriginReplica`; the entry bytes stay in the tree log and
   are read on demand. Catch-up sends entries in height order, at most 16 per
   request, as 16 KiB `TreeLogSync` chunks that the receiver reassembles within
-  a 32 MiB budget. Only Tier 1 serves, only a Tier 1 member takes entries,
-  and only backbone traffic from certified peers is accepted.
+  a 32 MiB budget. Only Tier 1 serves, it serves members and the servers that
+  the finalized plan seats next, and only backbone traffic from certified
+  peers is accepted.
+- A receiver that is behind asks several members at once for different parts
+  (`Sync/CatchUpPump.hpp`) and asks again when a part arrived, at most once
+  per 100 ms and member. Before this it asked once per digest (30 s), which
+  took 3.5 hours for the 28,000 blocks of one month.
+- A member that is more than two blocks behind answers tree routes with `421`,
+  as a server without the tree does, so its clients use another member.
 - A receiver verifies the commit proof (`verify_commit_proof`) under the vote
   keys and quorum of the epoch the entry's header names. It takes them from
   `SecurityDriver::authority_for_epoch`, which holds every epoch authority the

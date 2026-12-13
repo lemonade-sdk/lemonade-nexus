@@ -320,9 +320,10 @@ runs the merge once, after every server runs a release with tree operations.
   logged, and nothing after it applies. The merge commit verifies under the
   configured root management key instead.
 - **Tier 2 servers** hold no tree: they run no tree log, take no replicated
-  entry, and keep no tree file. A server that joins Tier 1 starts its log on
-  its first Tier 1 tick and catches up from Tier 1; a server that leaves
-  Tier 1 stops its log and deletes it with the rest of `data/tree/`. See
+  entry, and keep no tree file. A server that the finalized plan seats next
+  copies the log first and takes its seat with the whole log; a server that
+  leaves Tier 1 stops its log and deletes it with the rest of `data/tree/`
+  when a quorum of members holds the whole log. See
   [Architecture](Architecture#the-tree-on-tier-1-only).
 - **Lagging servers.** A Tier 1 server that missed a tree block does not
   halt. It applies nothing out of order, catches up through replication, and

@@ -110,11 +110,11 @@ The gated routes are `/api/join`, `/api/auth*`, `/api/link/*`, `/api/tree/*`,
 `/api/storage/*`, `/api/credentials/unrevoke`), whose admin permission is a
 tree permission (`Api/TreeRouteGate.hpp`).
 
-A server that enters Tier 1 starts from its files, which are empty on a
-server that was Tier 2, and catches up through Tier 1 tree log replication.
-A server that leaves Tier 1 closes
-the tree, stops the tree services, and deletes the files in the same tick
-that its last epoch ends.
+A server that enters Tier 1 copies the tree log from the members before its
+epoch begins, and takes its seat only with the whole log.
+A server that leaves Tier 1 closes the tree and stops the tree services in
+the same tick that its last epoch ends. It deletes the files when a quorum of
+members holds the whole log.
 
 The Genesis server issues the bootstrap certificate and never becomes Active,
 so it holds no tree unless a later epoch selects it. Before Epoch 1 activates
