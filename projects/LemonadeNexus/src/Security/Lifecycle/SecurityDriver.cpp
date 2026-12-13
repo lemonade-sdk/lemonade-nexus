@@ -1469,8 +1469,32 @@ void SecurityDriver::run_epoch_cadence(uint64_t now_ms) {
     // Selection now waits on two commitments in order: the finalized
     // eligibility state, then the finalized plan derived from it. Both travel
     // through maybe_propose; nothing here prepares anything locally.
+    maybe_end_aborted_attempt(now_ms);
     maybe_readmit_excluded(now_ms);
     note_boundary_hold();
+}
+
+void SecurityDriver::maybe_end_aborted_attempt(uint64_t now_ms) {
+    // Failed final checks abort this member's transition while its plan stays
+    // set, and a set plan blocks every later attempt.
+    const EpochTransition* transition = runtime_.epochs()->transition();
+    if (!plan_.has_value() || transition == nullptr ||
+        transition->phase != EpochTransitionPhase::Aborted) {
+        aborted_since_ms_.reset();
+        return;
+    }
+    if (!aborted_since_ms_.has_value()) {
+        aborted_since_ms_ = now_ms;
+    }
+    if (now_ms - *aborted_since_ms_ < constants::kBoundaryRecoverySeconds * 1000) {
+        return;
+    }
+    // One member's failed checks are not a mesh fact, so they exclude nobody:
+    // the members must derive one replacement plan.
+    aborted_since_ms_.reset();
+    runtime_.authority().abandon_dkg();
+    pending_dkg_.reset();
+    abandon_boundary("final readiness failed on this server; the attempt is replaced");
 }
 
 void SecurityDriver::maybe_readmit_excluded(uint64_t now_ms) {

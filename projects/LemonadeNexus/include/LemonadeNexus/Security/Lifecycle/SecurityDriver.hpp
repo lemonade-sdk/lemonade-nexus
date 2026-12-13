@@ -410,6 +410,7 @@ private:
     /// attempt for kBoundaryRecoverySeconds. Members that observed different
     /// silences, or a pool the exclusions left too small, then derive one plan
     /// again. Liveness only: attestation and the quorum decide as before.
+    void maybe_end_aborted_attempt(uint64_t now_ms);
     void maybe_readmit_excluded(uint64_t now_ms);
     void attest_self_for(EpochId epoch, const Digest& context);
     [[nodiscard]] bool eligibility_verdict_ok(const AttestationVerdict& verdict) const;
@@ -590,6 +591,7 @@ private:
     std::set<NodeId> boundary_failed_;
     /// When this node last abandoned an attempt of this boundary.
     uint64_t boundary_abandoned_ms_ = 0;
+    std::optional<uint64_t> aborted_since_ms_;
     /// The epoch whose boundary hold note_boundary_hold already logged.
     std::optional<EpochId> hold_logged_epoch_;
     std::map<NodeId, uint64_t> final_verdict_ms_;

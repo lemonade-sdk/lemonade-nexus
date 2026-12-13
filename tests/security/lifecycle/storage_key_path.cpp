@@ -63,7 +63,7 @@ protected:
 
     void on_tick(Node& node) override {
         if (auto it = stacks.find(node.id); it != stacks.end() && it->second.service) {
-            it->second.service->tick(mesh.now_ms);
+            it->second.service->tick(mesh.now_ms + storage_offset_ms);
         }
         if (auto it = vaults.find(node.id); it != vaults.end()) {
             it->second->tick(kWallBase + mesh.now_ms + wall_offset_ms);
@@ -426,6 +426,7 @@ protected:
     /// When set, only these holders accept an unlock attestation.
     std::optional<std::set<NodeId>> accepting_holders;
     uint64_t wall_offset_ms = 0;
+    uint64_t storage_offset_ms = 0;
     uint8_t storage_round_ = 0x80;
 };
 
@@ -1342,6 +1343,285 @@ TEST_F(StorageKeyMeltdown, WithAQuorumTheCapEndsTheRetiringShares) {
     }
     wall_offset_ms += constants::kStorageRetiringCapMs + kDayMs;
     ASSERT_TRUE(run_storage_until([&] { return !storage(late).holds_share(retiring); }));
+}
+
+// A network whose last epoch change was refused by some of its own voters, as
+// found on the live servers: ROOT holds a share and no seat, SN01 restarted after
+// the attempt, SN02 to SN05 still hold it, and SN04 and SN05 refuse every server
+// that rebooted.
+class FrozenBoundary : public StorageKeyPath {
+protected:
+    using Pair = std::pair<NodeId, NodeId>;  // verifier, subject
+
+    void freeze() {
+        std::vector<Node*> pool = founders;
+        pool.push_back(reserves[0]);
+        create_key(pool);
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        ASSERT_EQ(members.size(), 5u);
+        for (Node* node : pool)
+            if (std::find(members.begin(), members.end(), node) == members.end()) root_node = node;
+        ASSERT_NE(root_node, nullptr);
+        sn.assign(1, root_node);
+        sn.insert(sn.end(), members.begin(), members.end());
+        ASSERT_EQ(current_plan().holders.size(), 6u);
+        ASSERT_EQ(current_plan().threshold, 4);
+        start_epoch = sn[1]->driver->current_epoch()->underlying();
+        mesh.drop_if = [this](const Queued& item, const SecurityMessage& message) {
+            if (message.kind == SecurityMessageKind::StorageUnlockPartial)
+                ++served[{item.from, item.to}];
+            return false;
+        };
+        for (Node* node : sn) restart(node);
+
+        for (int verifier : {4, 5})
+            for (Node* subject : sn)
+                if (subject != sn[verifier]) always.insert({sn[verifier]->id, subject->id});
+        // SN02 and SN03 verified two rebooted servers for the first time in
+        // this attempt, which fails once for each.
+        for (int verifier : {2, 3})
+            for (int subject : {0, 1, 4, 5}) once.insert({sn[verifier]->id, sn[subject]->id});
+        observe_all = true;
+        for (int round = 0; round < 4; ++round) attest_round();
+        observe_all = false;
+        mesh.now_ms += constants::kTargetEpochSeconds * 1000;
+        ASSERT_TRUE(run([&] { return frozen(2) && frozen(3) && frozen(4) && frozen(5); }, 20));
+        once.clear();
+    }
+
+    /// Nexus restarts on one server. True once its data key is open.
+    bool restart(Node* node, int minutes = 10) {
+        const int before = served_to(node);
+        for (auto& [pair, count] : served)
+            if (pair.first == node->id) count = 0;
+        node->driver->flush_durable_state();
+        restart_node(*node);
+        node->driver->start(mesh.now_ms);
+        const uint64_t from = mesh.now_ms;
+        const bool back = run([&] {
+            const auto& data = storage(node).data_keys();
+            return data.state() == DataKeyState::Unlocked && data.unlock_verified();
+        }, minutes);
+        std::cout << "[measured] " << name(node) << (back ? " back after " : " NOT back after ")
+                  << (mesh.now_ms - from) / 1000 << " s, answers used "
+                  << served_to(node) - before << std::endl;
+        return back;
+    }
+
+    bool refused(const NodeId& verifier, const NodeId& subject) {
+        return always.contains({verifier, subject}) || once.erase({verifier, subject}) > 0;
+    }
+
+    void answer_storage() {
+        auto pending = std::move(mesh.captured_storage_challenges);
+        mesh.captured_storage_challenges.clear();
+        for (const auto& [challenger, challenge] : pending) {
+            if (mesh.offline.contains(challenge.node_id) || mesh.offline.contains(challenger))
+                continue;
+            auto verdict = passing_verdict(challenge.node_id, challenge.epoch, storage_round_++,
+                                           challenge.incarnation);
+            verdict.purpose = challenge.purpose;
+            verdict.context_digest = challenge.context_digest;
+            deliver(verdict, challenger, evidence_for(challenge.node_id, {}));
+        }
+    }
+
+    void answer_finals() {
+        auto pending = std::move(mesh.captured_final_challenges);
+        mesh.captured_final_challenges.clear();
+        std::set<NodeId> asked;
+        for (const auto& [challenger, challenge] : pending) {
+            if (mesh.offline.contains(challenge.node_id) || mesh.offline.contains(challenger))
+                continue;
+            const auto key =
+                mesh.nodes.at(challenge.node_id)->driver->vote_key_for_epoch(challenge.epoch);
+            if (!key.has_value()) {
+                mesh.captured_final_challenges.emplace_back(challenger, challenge);
+                continue;
+            }
+            auto verdict = passing_verdict(challenge.node_id, challenge.epoch, final_round_,
+                                           challenge.incarnation);
+            verdict.purpose = challenge.purpose;
+            verdict.context_digest = challenge.context_digest;
+            deliver(seen_by(verdict, challenger), challenger, evidence_for(challenge.node_id, *key));
+            asked.insert(challenger);
+        }
+        for (const auto& id : asked) {
+            if (mesh.captured_plans.empty()) continue;
+            const auto& plan = mesh.captured_plans.back().plan;
+            const auto key = mesh.nodes.at(id)->driver->vote_key_for_epoch(plan.next_epoch);
+            if (!key.has_value() ||
+                std::find(plan.selected.begin(), plan.selected.end(), id) == plan.selected.end())
+                continue;
+            mesh.nodes.at(id)->driver->on_attestation_verdict(
+                seen_by(final_verdict(plan, id, final_round_), id), evidence_for(id, *key));
+        }
+        ++final_round_;
+    }
+
+    void deliver(AttestationVerdict verdict, const NodeId& verifier,
+                 const AttestationEvidence& evidence) {
+        if (refused(verifier, verdict.node_id)) {
+            verdict.passed = false;
+            verdict.failure = AttestationFailure::SnpInvalid;
+            verdict.claims = VerifiedPlatformClaims{};
+        }
+        mesh.nodes.at(verifier)->driver->on_attestation_verdict(verdict, evidence);
+    }
+
+    /// The quarter-hourly checks. A server inside an attempt sends none.
+    void attest_round() {
+        ++attest_round_;
+        for (Node* observer : online(sn)) {
+            const auto* epochs = observer->runtime->epochs();
+            if (epochs == nullptr || (epochs->transition() != nullptr && !observe_all)) continue;
+            for (Node* reserve : sn) observer->driver->on_peer(reserve->id, mesh.now_ms);
+            const EpochId epoch = epochs->current().id;
+            for (Node* subject : online(sn)) {
+                if (subject == observer || (!observe_all && refused(observer->id, subject->id)))
+                    continue;
+                const auto key = subject->driver->vote_key_for_epoch(epoch);
+                observer->driver->on_attestation_verdict(
+                    eligibility_verdict(network, subject->id, epoch, attest_round_),
+                    evidence_for(subject->id,
+                                 key.value_or(nexus::crypto::Ed25519PublicKey{})));
+            }
+        }
+        mesh.pump();
+        advance(50);
+    }
+
+    void advance(int steps) {
+        for (int i = 0; i < steps; ++i) {
+            mesh.now_ms += 200;
+            for (Node* node : online(storage_nodes())) {
+                node->driver->tick(mesh.now_ms);
+                on_tick(*node);
+            }
+            mesh.pump();
+            answer_storage();
+            answer_finals();
+            mesh.pump();
+        }
+    }
+
+    bool run(const std::function<bool()>& done, int minutes) {
+        for (int minute = 0; minute < minutes; ++minute) {
+            for (int i = 0; i < 300; ++i) {
+                if (done()) return true;
+                advance(1);
+            }
+            if (mesh.now_ms - last_attest_ms_ >= constants::kReattestIntervalSeconds * 1000) {
+                last_attest_ms_ = mesh.now_ms;
+                attest_round();
+            }
+        }
+        return done();
+    }
+
+    bool frozen(int which) {
+        const auto* epochs = sn[which]->runtime->epochs();
+        return epochs != nullptr && epochs->transition() != nullptr &&
+               epochs->transition()->phase == EpochTransitionPhase::Aborted;
+    }
+
+    uint64_t epoch() {
+        uint64_t top = 0;
+        for (Node* node : online(sn))
+            if (node->driver->current_epoch().has_value())
+                top = std::max<uint64_t>(top, node->driver->current_epoch()->underlying());
+        return top;
+    }
+    bool moved() { return epoch() > start_epoch; }
+
+    int served_to(const Node* node) {
+        int total = 0;
+        for (const auto& [pair, count] : served)
+            if (pair.second == node->id) total = std::max(total, count);
+        return total;
+    }
+    /// Most answers any holder has given any one server.
+    void report(const char* when) {
+        std::cout << "[measured] " << when << ": epoch " << epoch() << " (start " << start_epoch
+                  << "), height " << sn[1]->driver->last_committed_height().underlying()
+                  << ", frozen";
+        for (int i = 1; i <= 5; ++i)
+            if (frozen(i)) std::cout << " SN0" << i;
+        std::cout << ", most answers used";
+        for (Node* node : sn) std::cout << " " << name(node) << "=" << served_to(node);
+        std::cout << std::endl;
+    }
+    std::string name(const Node* node) {
+        for (std::size_t i = 0; i < sn.size(); ++i)
+            if (sn[i] == node) return i == 0 ? "ROOT" : "SN0" + std::to_string(i);
+        return "?";
+    }
+
+    Node* root_node{nullptr};
+    std::vector<Node*> sn;
+    std::set<Pair> always, once;
+    std::map<Pair, int> served;
+    uint64_t start_epoch{0};
+    uint64_t last_attest_ms_{0};
+    uint8_t attest_round_{0};
+    bool observe_all{false};
+};
+
+// The servers that failed final checks give the attempt up by themselves, and
+// once all checks pass the next attempt completes without any restart.
+TEST_F(FrozenBoundary, AFailedAttemptEndsWithoutARestart) {
+    freeze();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    always.clear();
+    const bool done = run([&] { return moved(); }, 180);
+    report(done ? "moved" : "stuck");
+    EXPECT_TRUE(done);
+    for (int later = 0; done && later < 2; ++later) {
+        start_epoch = epoch();
+        EXPECT_TRUE(run([&] { return moved(); }, 100));
+    }
+}
+
+// The limit on answers per server is a rate. An epoch that stands for weeks
+// must not turn it into a total: every daily change costs each server one.
+TEST_F(StorageKeyPath, AStandingEpochConfirmsEveryDailyKeyChangeAndAFullStopAfterIt) {
+    std::vector<Node*> pool = founders;
+    pool.push_back(reserves[0]);
+    create_key(pool);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    const auto epoch = founders.front()->driver->current_epoch();
+    const auto confirmed = [&] {
+        const auto key = current_plan().storage_public_key;
+        return std::all_of(pool.begin(), pool.end(), [&](Node* node) {
+            const auto& data = storage(node).data_keys();
+            return data.wrapped_to() == key && !data.staged_to().has_value();
+        });
+    };
+    int days = 0;
+    for (; days < 12; ++days) {
+        const Digest from = storage(founders.front()).chain().current_digest;
+        wall_offset_ms += kDayMs;
+        storage_offset_ms += kDayMs;
+        if (!run_until_rotated_from(from) || !run_storage_until(confirmed)) break;
+    }
+    std::cout << "[measured] daily changes confirmed in one epoch: " << days << std::endl;
+    EXPECT_EQ(founders.front()->driver->current_epoch(), epoch);
+    EXPECT_EQ(days, 12);
+
+    // Past the life of the key before the last change, as on 6 December.
+    const Digest last = storage(founders.front()).chain().current_digest;
+    wall_offset_ms += constants::kStorageRetiringCapMs;
+    storage_offset_ms += constants::kStorageRetiringCapMs;
+    EXPECT_TRUE(run_until_rotated_from(last));
+    (void)run_storage_until(confirmed);
+    for (Node* node : pool) build_storage(*node);
+    const bool back = run_storage_until([&] {
+        return std::all_of(pool.begin(), pool.end(), [&](Node* node) {
+            return storage(node).data_keys().state() == DataKeyState::Unlocked;
+        });
+    });
+    std::cout << "[measured] after a full stop: " << (back ? "unlocked" : "locked") << std::endl;
+    EXPECT_TRUE(back);
 }
 
 TEST_F(StorageKeyPath, ARewrapReplacesTheStoredKeyOnlyAfterTheNewHoldersReproduceIt) {

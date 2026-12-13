@@ -370,10 +370,16 @@ inline constexpr uint64_t kStorageResendMs = 5000;
 // target epoch.
 inline constexpr uint32_t kStorageUnlocksPerRequesterPerEpoch = 8;
 inline constexpr uint32_t kStorageUnlockAttemptsPerRequesterPerEpoch = 64;
+// Both limits start again after this long, so they stay rates when an epoch
+// outlives its target.
+inline constexpr uint64_t kStorageUnlockBudgetMs = kTargetEpochSeconds * 1000;
 inline constexpr std::size_t kStorageMaxPendingUnlocks = 64;
 inline constexpr uint64_t kStorageUnlockPendingMs = 30'000;
 // Request digests a holder remembers per epoch to refuse replays.
 inline constexpr std::size_t kStorageMaxRememberedRequests = 4096;
+// How long a digest is remembered within one epoch. Five requesters at 64
+// challenges per budget period stay below the cap above.
+inline constexpr uint64_t kStorageRememberedRequestMs = 10 * kStorageUnlockBudgetMs;
 
 // Bound on one storage session message payload: a crate protocol message or a
 // holder plan, plus the pairwise seal.
