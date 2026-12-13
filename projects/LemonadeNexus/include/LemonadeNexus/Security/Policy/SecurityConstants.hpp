@@ -120,6 +120,11 @@ inline constexpr uint64_t kDkgStallSeconds = 300;
 // for the failed attempt has ended by then, so all of them derive one plan.
 inline constexpr uint64_t kBoundaryRecoverySeconds = 2 * kDkgStallSeconds;
 
+/// How many attempts of one boundary a member may have missed and still
+/// recognize the plan of the others. One attempt takes at least
+/// kBoundaryRecoverySeconds when it fails, so this covers a week.
+inline constexpr uint32_t kMaxPlanAttemptLead = 1024;
+
 // Tier 1 attestation is expensive; the budget binds to node identity and
 // epoch, never to an IP address (architecture 24). Initial value; a tuning
 // item.

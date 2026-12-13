@@ -258,16 +258,18 @@ public:
     [[nodiscard]] Digest pending_handoff_digest() const;
 
     /// The eligibility state this node would finalize for the next epoch, or
-    /// an empty digest when it can form none: not Active, a transition already
-    /// open, or a state already finalized. Finalizing it is what turns local
-    /// observations into the pool every honest node selects from. This is
+    /// an empty digest when it can form none: not Active, a plan committed, or
+    /// a transition already open. Finalizing it is what turns local
+    /// observations into the pool every honest node selects from. Finalizing
+    /// the same state again only moves its checkpoint. This is
     /// what a proposed or committed stage is matched against, so it does not
     /// wait on this node's own epoch clock: a member whose clock a restart
     /// reset recognizes the same finality the others reach.
     [[nodiscard]] Digest eligibility_stage_digest() const;
 
     /// eligibility_stage_digest once this node's own epoch clock aged the
-    /// epoch: the stage it proposes when it leads. Pacing only.
+    /// epoch, unless it already holds a finalized state: the stage it
+    /// proposes when it leads. Pacing only.
     [[nodiscard]] Digest pending_eligibility_digest() const;
 
     /// The next-epoch plan this node derives from the finalized eligibility
@@ -275,6 +277,13 @@ public:
     /// what authorizes selected candidates to prepare. Like
     /// eligibility_stage_digest, independent of this node's epoch clock.
     [[nodiscard]] Digest plan_stage_digest() const;
+
+    /// The attempt number with which this node's own plan has `digest`. The
+    /// number counts the plans a member saw commit, so a member that restarted
+    /// inside the boundary is behind the others. Everything else in the plan
+    /// must equal what this node derived.
+    [[nodiscard]] std::optional<uint32_t> plan_attempt_for(const Digest& digest) const;
+
 
     /// plan_stage_digest once this node's own epoch clock aged the epoch: the
     /// stage it proposes when it leads. Pacing only.
@@ -425,7 +434,7 @@ private:
     /// silences, or a pool the exclusions left too small, then derive one plan
     /// again. Liveness only: attestation and the quorum decide as before.
     void maybe_end_aborted_attempt(uint64_t now_ms);
-    void maybe_readmit_excluded(uint64_t now_ms);
+    void maybe_restart_selection(uint64_t now_ms);
     void attest_self_for(EpochId epoch, const Digest& context);
     [[nodiscard]] bool eligibility_verdict_ok(const AttestationVerdict& verdict) const;
     [[nodiscard]] std::optional<NextEpochPlan> derive_plan() const;
@@ -605,6 +614,7 @@ private:
     std::set<NodeId> boundary_failed_;
     /// When this node last abandoned an attempt of this boundary.
     uint64_t boundary_abandoned_ms_ = 0;
+    uint64_t eligibility_finalized_ms_ = 0;
     std::optional<uint64_t> aborted_since_ms_;
     /// The epoch whose boundary hold note_boundary_hold already logged.
     std::optional<EpochId> hold_logged_epoch_;

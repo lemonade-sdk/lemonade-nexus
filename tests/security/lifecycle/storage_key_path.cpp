@@ -1453,8 +1453,8 @@ protected:
             if (!key.has_value() ||
                 std::find(plan.selected.begin(), plan.selected.end(), id) == plan.selected.end())
                 continue;
-            mesh.nodes.at(id)->driver->on_attestation_verdict(
-                seen_by(final_verdict(plan, id, final_round_), id), evidence_for(id, *key));
+            deliver(seen_by(final_verdict(plan, id, final_round_), id), id,
+                    evidence_for(id, *key));
         }
         ++final_round_;
     }
@@ -1580,6 +1580,79 @@ TEST_F(FrozenBoundary, AFailedAttemptEndsWithoutARestart) {
         start_epoch = epoch();
         EXPECT_TRUE(run([&] { return moved(); }, 100));
     }
+}
+
+// A server that votes for the first time since a reboot fails its first check
+// of itself once. Without a spare server the others cannot replace it, and the
+// change must still come: they take it back and try again.
+TEST_F(FrozenBoundary, ANewVoterThatFailsOnceDoesNotEndTheChangesWithoutASpare) {
+    freeze();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    always.clear();
+    ASSERT_TRUE(run([&] { return moved(); }, 180));
+    const auto members = [&] {
+        std::set<NodeId> out;
+        for (Node* node : online(sn)) {
+            const auto* epochs = node->runtime->epochs();
+            if (epochs == nullptr || epochs->current().id.underlying() != epoch()) continue;
+            for (const auto& id : epochs->current().tier1_members.members()) out.insert(id);
+        }
+        return out;
+    };
+    const auto voters = members();
+    ASSERT_EQ(voters.size(), 5u);
+    for (Node* node : sn)
+        if (!voters.contains(node->id)) mesh.offline.insert(node->id);
+    once = {{sn[0]->id, sn[0]->id}};
+    if (!voters.contains(sn[0]->id)) once = {{*voters.begin(), *voters.begin()}};
+    for (int change = 1; change <= 3; ++change) {
+        start_epoch = epoch();
+        const uint64_t since = mesh.now_ms;
+        ASSERT_TRUE(run([&] { return moved(); }, 150)) << "change " << change;
+        std::cout << "[measured] change " << change << " after "
+                  << (mesh.now_ms - since) / 60000 << " min" << std::endl;
+        EXPECT_EQ(members(), voters);
+        EXPECT_TRUE(once.empty()) << "the failing check never ran";
+    }
+}
+
+// A restart inside an attempt loses what the boundary already decided: the
+// eligibility state and the number of attempts. Two restarted voters of five
+// and the other three must still agree on one plan.
+TEST_F(FrozenBoundary, VotersThatRestartInsideAnAttemptRejoinTheBoundary) {
+    freeze();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    always.clear();
+    ASSERT_TRUE(run([&] { return moved(); }, 180));
+    start_epoch = epoch();
+    std::vector<Node*> voters;
+    for (Node* node : sn) {
+        const auto* epochs = node->runtime->epochs();
+        if (epochs != nullptr && epochs->current().id.underlying() == start_epoch)
+            voters.push_back(node);
+    }
+    ASSERT_EQ(voters.size(), 5u);
+    for (Node* node : sn)
+        if (std::find(voters.begin(), voters.end(), node) == voters.end())
+            mesh.offline.insert(node->id);
+
+    // One voter fails its own check in every attempt, so no attempt completes.
+    always.insert({voters[0]->id, voters[0]->id});
+    const auto attempting = [&] {
+        const auto* transition = voters[4]->runtime->epochs()->transition();
+        return transition != nullptr && transition->phase != EpochTransitionPhase::Aborted;
+    };
+    ASSERT_TRUE(run(attempting, 75));
+    ASSERT_TRUE(restart(voters[1]));
+    ASSERT_TRUE(run([&] { return !attempting(); }, 60));
+    ASSERT_TRUE(restart(voters[2]));
+    run([] { return false; }, 30);
+    ASSERT_FALSE(moved());
+    always.clear();
+    const uint64_t since = mesh.now_ms;
+    EXPECT_TRUE(run([&] { return moved(); }, 120));
+    std::cout << "[measured] moved " << (mesh.now_ms - since) / 60000
+              << " min after the last fault" << std::endl;
 }
 
 // The limit on answers per server is a rate. An epoch that stands for weeks
