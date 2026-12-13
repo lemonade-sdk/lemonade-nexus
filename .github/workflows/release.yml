@@ -127,7 +127,12 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates
           apt-get update --snapshot "$UBUNTU_SNAPSHOT"
-          apt-get install -y --no-install-recommends --snapshot "$UBUNTU_SNAPSHOT" \
+          # Installing ca-certificates may bring a newer libssl3t64 than the snapshot has.
+          # Its libssl-dev needs the same revision, so the snapshot wins.
+          printf 'Package: *\nPin: release o=Ubuntu\nPin-Priority: 1001\n' \
+            > /etc/apt/preferences.d/snapshot
+          apt-get install -y --no-install-recommends --allow-downgrades \
+            --snapshot "$UBUNTU_SNAPSHOT" \
             gcc-13 g++-13 gcc g++ make cmake ninja-build pkg-config file git curl \
             python3 dpkg-dev libssl-dev libjson-c-dev libcurl4-openssl-dev uuid-dev
           test "$(gcc -dumpfullversion)" = "$GCC_VERSION"
@@ -720,7 +725,12 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates
           apt-get update --snapshot "$UBUNTU_SNAPSHOT"
-          apt-get install -y --no-install-recommends --snapshot "$UBUNTU_SNAPSHOT" \
+          # Installing ca-certificates may bring a newer libssl3t64 than the snapshot has.
+          # Its libssl-dev needs the same revision, so the snapshot wins.
+          printf 'Package: *\nPin: release o=Ubuntu\nPin-Priority: 1001\n' \
+            > /etc/apt/preferences.d/snapshot
+          apt-get install -y --no-install-recommends --allow-downgrades \
+            --snapshot "$UBUNTU_SNAPSHOT" \
             gcc-13 g++-13 gcc g++ make cmake ninja-build pkg-config file git curl \
             python3 dpkg-dev libssl-dev libjson-c-dev libcurl4-openssl-dev uuid-dev
           test "$(gcc -dumpfullversion)" = "$GCC_VERSION"
