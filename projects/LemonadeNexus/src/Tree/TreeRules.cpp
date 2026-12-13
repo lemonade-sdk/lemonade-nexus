@@ -208,6 +208,19 @@ std::optional<std::string> delta_content_refusal(const NodeMap& nodes,
         // to an administrator of the parent.
         const auto signer_canon = canonical_principal(delta.signer_pubkey);
         const auto own_canon = canonical_principal(data.mgmt_pubkey);
+        // A record counts as a join of its key under every group above it
+        // (principal_joined_under). A key that others already use and that has not
+        // joined under the creator's groups needs its owner's consent for that.
+        if (!own_canon.empty() && own_canon != signer_canon &&
+            !administers_root(nodes, data.parent_id, delta.signer_pubkey)) {
+            const auto scope = admin_anchor(nodes, data.parent_id, delta.signer_pubkey);
+            const bool is_in_use = std::any_of(nodes.begin(), nodes.end(), [&](const auto& entry) {
+                return canonical_principal(entry.second.mgmt_pubkey) == own_canon;
+            });
+            if (is_in_use && !(scope && principal_joined_under(nodes, *scope, data.mgmt_pubkey))) {
+                return std::string{"the management key belongs to an identity of another group"};
+            }
+        }
         bool names_others = false;
         for (const auto& a : data.assignments) {
             const auto canon = canonical_principal(a.management_pubkey);
