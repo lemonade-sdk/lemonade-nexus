@@ -179,6 +179,8 @@ add_nexus_test(test_gossip_security_transport test_gossip_security_transport.cpp
 # Origin-sequenced replica used by DNS catch-up: ordering, tombstones, digest
 # comparison, catch-up planning and the bounded wire codec.
 add_nexus_test(test_origin_replica test_origin_replica.cpp)
+# How long a new Tier 1 member copies a tree log of the live size.
+add_nexus_test(test_tree_copy test_tree_copy.cpp)
 # Device presence: online window, merge by maximum, clock skew, and the
 # bounded PresenceSync codec.
 add_nexus_test(test_device_presence test_device_presence.cpp)

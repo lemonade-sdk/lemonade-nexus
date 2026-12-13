@@ -113,6 +113,11 @@ struct SecurityDriverConfig {
     /// One of the Tier 1 prerequisites, and the mesh knows it rather than the
     /// platform. Unset leaves the fact false and nobody becomes eligible.
     std::function<bool(const NodeId&)> certificate_source;
+
+    /// Whether this candidate holds everything its seat needs besides the
+    /// certified state: the permission tree. It claims readiness only then.
+    /// Unset claims it at once.
+    std::function<bool()> candidate_holds_state;
 };
 
 class SecurityDriver final : public ISecurityEvents {
@@ -198,6 +203,15 @@ public:
     /// only the finalized handoff changes the membership. io thread.
     [[nodiscard]] const NextEpochPlan* committed_plan() const {
         return plan_.has_value() ? &*plan_ : nullptr;
+    }
+
+    /// The finalized plan that seats this server next, while it prepares for
+    /// the seat from outside the current epoch; nullptr otherwise. io thread.
+    [[nodiscard]] const NextEpochPlan* adopted_plan() const {
+        return adoption_.has_value() ? &adoption_->plan : nullptr;
+    }
+    void set_candidate_holds_state(std::function<bool()> source) {
+        config_.candidate_holds_state = std::move(source);
     }
 
     // --- ISecurityEvents ---

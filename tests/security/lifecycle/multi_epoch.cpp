@@ -137,6 +137,82 @@ struct MultiEpochMesh : RotatingMeshBase {
     }
 };
 
+// A chosen server copies the permission tree before it claims its seat. With the
+// live log of 28,043 blocks that takes about 200 s (tests/test_tree_copy.cpp);
+// the old epoch goes on meanwhile, and the attempt is not replaced.
+TEST_F(MultiEpochMesh, AChosenServerTakesItsSeatOnlyWithTheWholeTree) {
+    constexpr uint64_t kCopyMs = 200'000;
+    bootstrap();
+    run_until_committed(1);
+    introduce_reserves();
+    mesh.offline.insert(founders[4]->id);
+    std::vector<Node*> members(founders.begin(), founders.begin() + 4);
+    Node* candidate = reserves[0];
+    std::vector<Node*> pool = members;
+    pool.push_back(candidate);
+    uint64_t copied_at = UINT64_MAX;
+    candidate->driver->set_candidate_holds_state([&] { return mesh.now_ms >= copied_at; });
+    observe(members, pool, 1);
+    run_to_plan(members);
+    const auto selected = selected_nodes(*members.front());
+    ASSERT_NE(std::find(selected.begin(), selected.end(), candidate), selected.end());
+    const uint64_t planned = mesh.now_ms;
+    copied_at = planned + kCopyMs;
+    const std::size_t plans = mesh.captured_plans.size();
+    const uint64_t height = members.front()->driver->last_committed_height().underlying();
+    while (mesh.now_ms < copied_at) {
+        step(1, with_candidates(members, selected));
+        answer_final_challenges();
+        ASSERT_EQ(members.front()->driver->current_epoch(), 1u)
+            << "seated after " << (mesh.now_ms - planned) / 1000 << " s without the tree";
+        ASSERT_TRUE(mesh.captured_readiness.empty());
+    }
+    EXPECT_GE(members.front()->driver->last_committed_height().underlying(), height);
+    run_to_activation(members, selected, 2);
+    EXPECT_EQ(mesh.captured_plans.size(), plans) << "the first attempt was replaced";
+    EXPECT_TRUE(candidate->driver->is_tier1_member());
+    std::cout << "[measured] seated " << (mesh.now_ms - copied_at) / 1000
+              << " s after the copy was complete" << std::endl;
+}
+
+// A chosen server that never gets the tree loses its place to the next one.
+TEST_F(MultiEpochMesh, AChosenServerWithoutTheTreeIsReplaced) {
+    bootstrap();
+    run_until_committed(1);
+    introduce_reserves();
+    mesh.offline.insert(founders[4]->id);
+    std::vector<Node*> members(founders.begin(), founders.begin() + 4);
+    std::vector<Node*> pool = members;
+    Node* stuck = nullptr;
+    for (Node* reserve : {reserves[0], reserves[1]}) {
+        pool.push_back(reserve);
+        reserve->driver->set_candidate_holds_state(
+            [&stuck, reserve] { return stuck != nullptr && stuck != reserve; });
+    }
+    observe(members, pool, 1);
+    run_to_plan(members);
+    auto selected = selected_nodes(*members.front());
+    const auto outside = std::find_if(selected.begin(), selected.end(), [&](Node* n) {
+        return std::find(members.begin(), members.end(), n) == members.end();
+    });
+    ASSERT_NE(outside, selected.end());
+    stuck = *outside;
+    const std::size_t plans = mesh.captured_plans.size();
+    const uint64_t from = mesh.now_ms;
+    std::vector<Node*> everyone = members;
+    everyone.push_back(reserves[0]);
+    everyone.push_back(reserves[1]);
+    while (mesh.captured_plans.size() == plans && mesh.now_ms - from < 3600'000) {
+        step(1, everyone);
+        answer_final_challenges();
+    }
+    ASSERT_GT(mesh.captured_plans.size(), plans) << "no replacement within an hour";
+    const auto& next = latest_plan().selected;
+    EXPECT_EQ(std::find(next.begin(), next.end(), stuck->id), next.end());
+    std::cout << "[measured] replaced after " << (mesh.now_ms - from) / 1000 << " s" << std::endl;
+    EXPECT_EQ(members.front()->driver->current_epoch(), 1u);
+}
+
 // An idle Tier 2 reserve, holding only the pinned anchor, walks to the chain
 // head on its own cadence: the base page carries Epoch 1 under the Genesis
 // signature, and each later page carries verified handoff links.

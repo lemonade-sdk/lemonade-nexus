@@ -3882,11 +3882,24 @@ TEST_F(GossipIngressSecurityTest, TreeLogEntriesReplicateOverTheBackbone) {
                status_for(c, a_b64).value("mesh_key_known", false);
     }));
 
-    // One digest round from A: C requests every height and receives the
-    // entries whole and in order, the large one reassembled from chunks.
+    // C is Tier 2 and no plan seats it: A serves it no entry.
+    c.gossip->set_tree_role(false);
+    c.gossip->set_tree_copying(true);
     gossip::GossipBallotTestAccess::send_sync_digests(*a.gossip);
-    ASSERT_TRUE(pump_until([&] { return received_c.size() == 3; }, std::chrono::seconds(5)));
+    pump_for(std::chrono::milliseconds(2000));
+    EXPECT_TRUE(received_c.empty());
+    EXPECT_FALSE(c.gossip->tree_copy_complete(1));
+    EXPECT_FALSE(c.gossip->tree_held_by_quorum(4, 1));
+
+    // A plan seats it. One digest round from A: C requests every height and
+    // receives the entries whole and in order, the large one reassembled from
+    // chunks.
+    a.gossip->set_tree_candidate_source([&](const std::string& pk) { return pk == c_b64; });
+    gossip::GossipBallotTestAccess::send_sync_digests(*a.gossip);
+    ASSERT_TRUE(pump_until([&] { return received_c.size() == 3; }, std::chrono::seconds(10)));
     for (uint64_t h = 1; h <= 3; ++h) EXPECT_EQ(received_c[h - 1], log_a[h]) << "height " << h;
+    EXPECT_TRUE(c.gossip->tree_copy_complete(1));
+    EXPECT_TRUE(c.gossip->tree_held_by_quorum(3, 1));
 
     // The next round finds C in sync, and C reports it to A. A pulls nothing
     // from a Tier 2 server.

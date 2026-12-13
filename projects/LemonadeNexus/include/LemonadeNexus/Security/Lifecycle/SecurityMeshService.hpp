@@ -229,6 +229,12 @@ public:
     /// context runs.
     void set_tick_hook(std::function<void()> hook) { tick_hook_ = std::move(hook); }
 
+    /// See SecurityDriverConfig::candidate_holds_state. Call before the io
+    /// context runs.
+    void set_candidate_holds_state(std::function<bool()> source) {
+        driver_.set_candidate_holds_state(std::move(source));
+    }
+
     /// The storage key service. Always built: the threshold storage key is not
     /// optional. Its DataKeyService reads (state, data_key) are thread-safe;
     /// everything else runs on the io thread.

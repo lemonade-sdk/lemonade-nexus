@@ -10,6 +10,7 @@
 #include <LemonadeNexus/Security/Transport/SecurityTransport.hpp>
 #include <LemonadeNexus/Storage/FileStorageService.hpp>
 #include <LemonadeNexus/Crypto/SodiumCryptoService.hpp>
+#include <LemonadeNexus/Sync/CatchUpPump.hpp>
 #include <LemonadeNexus/Sync/EntryChunks.hpp>
 #include <LemonadeNexus/Sync/OriginReplica.hpp>
 
@@ -467,6 +468,14 @@ private:
     /// One chunk of a committed tree log entry (TreeLogSync). Accepted only on
     /// the backbone from a certified Tier 1 peer; the assembled entry goes to
     /// the tree entry sink, which verifies it.
+    [[nodiscard]] bool takes_tree_entries() const {
+        return tree_role_active_.load() || tree_copying_.load();
+    }
+    void ask_for_tree_entries(const GossipPeer& peer, uint64_t since);
+    /// Sends the catch-up requests that are due and comes back while this
+    /// server is behind. io thread.
+    void run_tree_pump();
+    void arm_tree_pump();
     void handle_tree_log_sync(const asio::ip::udp::endpoint& sender,
                               const std::string& sender_pubkey,
                               const uint8_t* payload, std::size_t payload_len, Via via);
@@ -834,6 +843,17 @@ private:
     std::function<std::optional<std::vector<uint8_t>>(uint64_t)> tree_entry_source_;
     std::function<void(std::vector<uint8_t>)> tree_entry_sink_;
     std::unique_ptr<sync::EntryAssembler> tree_assembler_;
+    std::function<bool(const std::string&)> tree_candidate_;
+    // Set while this server copies the tree for its next seat.
+    std::atomic<bool>                     tree_copying_{false};
+    std::atomic<uint64_t>                 tree_head_{0};
+    mutable std::mutex                    tree_pump_mutex_;
+    sync::CatchUpPump                     tree_pump_;
+    asio::steady_timer                    tree_pump_timer_;
+    bool                                  tree_pump_armed_{false};
+    uint64_t                              tree_probe_until_ms_{0};
+    uint64_t                              tree_probe_last_ms_{0};
+    std::size_t                           tree_probe_next_{0};
     // Ops mode: the record transfer pool (Digest, DeltaRequest,
     // DeltaResponse) no longer carries tree changes; tree replication does.
     std::atomic<bool>                     tree_transfer_retired_{false};
@@ -956,6 +976,29 @@ public:
     /// before start() on a server that does not hold the tree, so the pool
     /// is never read. io thread, or before the io context runs.
     void set_tree_role(bool holds_tree);
+
+    /// True while this server copies the tree for a seat that a finalized plan
+    /// gives it. It takes entries from Tier 1 and serves none. io thread, or
+    /// before the io context runs.
+    void set_tree_copying(bool copying);
+
+    /// Names the servers a finalized plan seats next. Tier 1 serves the tree
+    /// log to them and to its own members, and to nobody else. Thread-safe
+    /// source; call before the io context runs.
+    void set_tree_candidate_source(std::function<bool(const std::string&)> source) {
+        tree_candidate_ = std::move(source);
+    }
+
+    /// Whether the local log reaches the height that members report, up to
+    /// kTreeCurrentSlack blocks. One lying member out of five changes nothing.
+    /// False until enough members have reported. Thread-safe.
+    [[nodiscard]] bool tree_copy_complete(std::size_t members) const;
+    /// Whether the local log is known to be more than kTreeCurrentSlack blocks
+    /// behind. Thread-safe.
+    [[nodiscard]] bool tree_behind(std::size_t members) const;
+    /// Whether a consensus quorum of `members` reports a log of at least
+    /// `height` blocks. Thread-safe.
+    [[nodiscard]] bool tree_held_by_quorum(uint64_t height, std::size_t members) const;
 
     /// Stop the record transfer pool for tree changes (ops mode): no transfer
     /// digest is sent, and Digest, DeltaRequest, and DeltaResponse are

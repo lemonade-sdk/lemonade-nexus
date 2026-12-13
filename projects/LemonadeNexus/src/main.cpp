@@ -71,6 +71,8 @@
 #  include <LemonadeNexusAttestd/AttestdClient.hpp>
 #endif
 
+#include <charconv>
+#include <utility>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -1342,11 +1344,30 @@ int main(int argc, char* argv[]) {
     // deletes nothing.
     // ========================================================================
     const nexus::security::NodeId self_node{gossip.keypair().public_key};
+    // The tree and its log are opened once, to copy them before the seat or on
+    // Tier 1 entry, whichever comes first.
+    bool tree_open = false;
+    const auto open_tree_log = [&] {
+        if (!tree_consensus) return;
+        if (!tree_consensus->start()) {
+            // Fail closed: the server serves its last committed tree but
+            // applies, votes for, and accepts no tree operation. The updater's
+            // health report shows the halt.
+            spdlog::error("Tree operations halted at Tier 1 entry: {}",
+                          tree_consensus->halt_reason());
+        }
+        for (uint64_t height = 1; height <= tree_consensus->status_summary().height; ++height) {
+            gossip.offer_tree_height(height);
+        }
+    };
     nexus::tree::TreeRole tree_role{nexus::tree::TreeRole::Hooks{
         .enter =
             [&] {
-                storage.ensure_tree_directories();
-                tree.start();
+                const bool copied = std::exchange(tree_open, true);
+                if (!copied) {
+                    storage.ensure_tree_directories();
+                    tree.start();
+                }
                 // Restore the client mesh peers from the finalized tree. The
                 // dataplane peer table lives only in memory, so an in-place
                 // restart (a rolling self-update restarts every server) would
@@ -1380,24 +1401,13 @@ int main(int argc, char* argv[]) {
                 // (TreeConsensus::set_root_request), or it comes with the
                 // tree merge commit.
                 gossip.set_tree_role(true);
+                if (!copied) open_tree_log();
                 if (tree_consensus) {
-                    if (!tree_consensus->start()) {
-                        // Fail closed: the server serves its last committed
-                        // tree but applies, votes for, and accepts no tree
-                        // operation. The updater's health report shows the
-                        // halt.
-                        spdlog::error("Tree operations halted at Tier 1 entry: {}",
-                                      tree_consensus->halt_reason());
-                    }
                     // Only a server that holds the tree reports a tree log to
                     // the updater; a Tier 2 server reports its own status only.
                     {
                         std::lock_guard lock(tree_status_source.mutex);
                         tree_status_source.tree = tree_consensus.get();
-                    }
-                    for (uint64_t height = 1;
-                         height <= tree_consensus->status_summary().height; ++height) {
-                        gossip.offer_tree_height(height);
                     }
                 }
                 if (sync_ipam) sync_ipam();
@@ -1406,6 +1416,7 @@ int main(int argc, char* argv[]) {
             },
         .leave =
             [&] {
+                tree_open = false;
                 if (forward_authorizer) forward_authorizer->stop();
                 boringtun_service.dataplane().set_forward_policy(
                     nexus::boringtun::deny_forward_policy());
@@ -1426,7 +1437,48 @@ int main(int argc, char* argv[]) {
                 auth_service.purge_link_tokens();
                 gossip.purge_link_tokens();
             },
+        .prepare =
+            [&] {
+                storage.ensure_tree_directories();
+                tree.start();
+                tree_open = true;
+                gossip.set_tree_copying(true);
+                open_tree_log();
+                return true;
+            },
+        .may_purge =
+            [&] {
+                std::error_code ec;
+                uint64_t height = 0;
+                for (const auto& item :
+                     std::filesystem::directory_iterator(storage.data_root() / "tree" / "log", ec)) {
+                    const auto stem = item.path().stem().string();
+                    uint64_t value = 0;
+                    const auto end = stem.data() + stem.size();
+                    if (std::from_chars(stem.data(), end, value).ptr == end) {
+                        height = std::max(height, value);
+                    }
+                }
+                return height == 0 ||
+                       gossip.tree_held_by_quorum(height, mesh->membership().members.size());
+            },
     }};
+    gossip.set_tree_candidate_source([mesh](const std::string& pubkey) {
+        const auto key = nexus::crypto::from_base64(pubkey);
+        const auto next = mesh->membership().next_members;
+        return std::any_of(next.begin(), next.end(), [&](const nexus::security::NodeId& node) {
+            return std::equal(key.begin(), key.end(), node.bytes.begin(), node.bytes.end());
+        });
+    });
+    mesh->set_candidate_holds_state([mesh, &gossip, &tree_role] {
+        return tree_role.state() == nexus::tree::TreeRoleState::Copying &&
+               gossip.tree_copy_complete(mesh->membership().members.size());
+    });
+    // A member that fell behind sends its clients to another server, the same
+    // way a server without the tree does.
+    const auto serves_tree = [mesh, &gossip, &tree_role] {
+        return tree_role.holds_tree() && !gossip.tree_behind(mesh->membership().members.size());
+    };
     const auto update_tree_role = [&tree_role, mesh, self_node, vault = storage_vault.get()] {
         const auto snapshot = mesh->membership();
         auto view = nexus::tree::MembershipView::Unknown;
@@ -1434,6 +1486,9 @@ int main(int argc, char* argv[]) {
             view = std::find(snapshot.members.begin(), snapshot.members.end(), self_node) !=
                            snapshot.members.end()
                        ? nexus::tree::MembershipView::Member
+                   : std::find(snapshot.next_members.begin(), snapshot.next_members.end(),
+                               self_node) != snapshot.next_members.end()
+                       ? nexus::tree::MembershipView::Candidate
                        : nexus::tree::MembershipView::NonMember;
         }
         tree_role.update(view, vault == nullptr || vault->files_ready());
@@ -1539,8 +1594,8 @@ int main(int argc, char* argv[]) {
             },
         // A member proves its endpoint only while it holds and serves the tree.
         .tier1_identity =
-            [mesh, self_node, &tree_role]() -> std::optional<nexus::api::Tier1Identity> {
-                if (!tree_role.holds_tree()) return std::nullopt;
+            [mesh, self_node, serves_tree]() -> std::optional<nexus::api::Tier1Identity> {
+                if (!serves_tree()) return std::nullopt;
                 const auto snapshot = mesh->membership();
                 if (!snapshot.known ||
                     std::find(snapshot.members.begin(), snapshot.members.end(), self_node) ==
@@ -1580,7 +1635,7 @@ int main(int argc, char* argv[]) {
 
     // Rate limit first, then the tree gate: on a server that does not hold
     // the tree every tree route answers a plain 421 (TreeRouteGate.hpp).
-    const std::function<bool()> holds_tree = [&tree_role] { return tree_role.holds_tree(); };
+    const std::function<bool()> holds_tree = serves_tree;
     auto pre_routing_handler = [&rate_limit_handler, &holds_tree](
                                    const httplib::Request& req,
                                    httplib::Response& res) -> httplib::Server::HandlerResponse {

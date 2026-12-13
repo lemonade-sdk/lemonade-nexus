@@ -2961,6 +2961,9 @@ void SecurityDriver::on_candidate_sync_response(const SyncResponse& response,
     if (response.high_qc.height < adoption_->plan.checkpoint_height) {
         return;  // Certified, but before the plan's checkpoint: keep syncing.
     }
+    if (config_.candidate_holds_state && !config_.candidate_holds_state()) {
+        return;  // The tree is not copied yet: ask again and claim nothing.
+    }
     adoption_->state_synced = true;
     adoption_->verified_qc = response.high_qc;
 
