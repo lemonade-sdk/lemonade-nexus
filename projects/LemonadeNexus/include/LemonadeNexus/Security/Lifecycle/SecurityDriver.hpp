@@ -113,6 +113,11 @@ struct SecurityDriverConfig {
     /// One of the Tier 1 prerequisites, and the mesh knows it rather than the
     /// platform. Unset leaves the fact false and nobody becomes eligible.
     std::function<bool(const NodeId&)> certificate_source;
+
+    /// Whether this candidate holds everything its seat needs besides the
+    /// certified state: the permission tree. It claims readiness only then.
+    /// Unset claims it at once.
+    std::function<bool()> candidate_holds_state;
 };
 
 class SecurityDriver final : public ISecurityEvents {
@@ -200,6 +205,15 @@ public:
         return plan_.has_value() ? &*plan_ : nullptr;
     }
 
+    /// The finalized plan that seats this server next, while it prepares for
+    /// the seat from outside the current epoch; nullptr otherwise. io thread.
+    [[nodiscard]] const NextEpochPlan* adopted_plan() const {
+        return adoption_.has_value() ? &adoption_->plan : nullptr;
+    }
+    void set_candidate_holds_state(std::function<bool()> source) {
+        config_.candidate_holds_state = std::move(source);
+    }
+
     // --- ISecurityEvents ---
     void on_vote_sent(const Vote&, const NodeId&) override {}
     void on_certificate(const QuorumCertificate& certificate) override;
@@ -244,16 +258,18 @@ public:
     [[nodiscard]] Digest pending_handoff_digest() const;
 
     /// The eligibility state this node would finalize for the next epoch, or
-    /// an empty digest when it can form none: not Active, a transition already
-    /// open, or a state already finalized. Finalizing it is what turns local
-    /// observations into the pool every honest node selects from. This is
+    /// an empty digest when it can form none: not Active, a plan committed, or
+    /// a transition already open. Finalizing it is what turns local
+    /// observations into the pool every honest node selects from. Finalizing
+    /// the same state again only moves its checkpoint. This is
     /// what a proposed or committed stage is matched against, so it does not
     /// wait on this node's own epoch clock: a member whose clock a restart
     /// reset recognizes the same finality the others reach.
     [[nodiscard]] Digest eligibility_stage_digest() const;
 
     /// eligibility_stage_digest once this node's own epoch clock aged the
-    /// epoch: the stage it proposes when it leads. Pacing only.
+    /// epoch, unless it already holds a finalized state: the stage it
+    /// proposes when it leads. Pacing only.
     [[nodiscard]] Digest pending_eligibility_digest() const;
 
     /// The next-epoch plan this node derives from the finalized eligibility
@@ -261,6 +277,13 @@ public:
     /// what authorizes selected candidates to prepare. Like
     /// eligibility_stage_digest, independent of this node's epoch clock.
     [[nodiscard]] Digest plan_stage_digest() const;
+
+    /// The attempt number with which this node's own plan has `digest`. The
+    /// number counts the plans a member saw commit, so a member that restarted
+    /// inside the boundary is behind the others. Everything else in the plan
+    /// must equal what this node derived.
+    [[nodiscard]] std::optional<uint32_t> plan_attempt_for(const Digest& digest) const;
+
 
     /// plan_stage_digest once this node's own epoch clock aged the epoch: the
     /// stage it proposes when it leads. Pacing only.
@@ -406,10 +429,19 @@ private:
     /// pool unable to fill the Tier 1 target, the state in which no plan is
     /// proposed and the epoch holds. Visibility only; it changes nothing.
     void note_boundary_hold();
+    /// Ends this boundary's exclusions once no plan followed the last abandoned
+    /// attempt for kBoundaryRecoverySeconds. Members that observed different
+    /// silences, or a pool the exclusions left too small, then derive one plan
+    /// again. Liveness only: attestation and the quorum decide as before.
+    void maybe_end_aborted_attempt(uint64_t now_ms);
+    void maybe_restart_selection(uint64_t now_ms);
     void attest_self_for(EpochId epoch, const Digest& context);
     [[nodiscard]] bool eligibility_verdict_ok(const AttestationVerdict& verdict) const;
     [[nodiscard]] std::optional<NextEpochPlan> derive_plan() const;
-    [[nodiscard]] std::optional<CandidateReadiness> derive_readiness() const;
+    /// `require_fresh` holds for a set this node proposes or votes for. A set
+    /// the quorum already committed is recognized without it.
+    [[nodiscard]] std::optional<CandidateReadiness> derive_readiness(
+        bool require_fresh = true) const;
     [[nodiscard]] std::optional<EpochHandoff> derive_handoff() const;
     void on_plan_committed(const ConsensusCommit& commit);
     void on_readiness_committed(const ConsensusCommit& commit);
@@ -574,11 +606,16 @@ private:
     // Member-side boundary pipeline. The committed plan, the freshness clock
     // for final verdicts, the state-ready set, and the finalized readiness
     // reset at activation or abandonment. The attempt counter and the failed
-    // set span every attempt of one boundary and reset at activation only.
+    // set span the attempts of one boundary. Both reset at activation; the failed
+    // set also resets when the boundary stays without a plan.
     std::optional<NextEpochPlan> plan_;
     CommitProof plan_proof_;
     uint32_t plans_committed_ = 0;
     std::set<NodeId> boundary_failed_;
+    /// When this node last abandoned an attempt of this boundary.
+    uint64_t boundary_abandoned_ms_ = 0;
+    uint64_t eligibility_finalized_ms_ = 0;
+    std::optional<uint64_t> aborted_since_ms_;
     /// The epoch whose boundary hold note_boundary_hold already logged.
     std::optional<EpochId> hold_logged_epoch_;
     std::map<NodeId, uint64_t> final_verdict_ms_;

@@ -78,6 +78,16 @@ constexpr std::size_t kTreeReplicaMaxEntries = std::size_t{1} << 20;
 // out in height order, so the requester applies them as they arrive.
 constexpr std::size_t kTreeSyncMaxEntriesPerRequest = 16;
 constexpr std::size_t kTreeSyncMaxBytesPerRequest = 2u * 1024u * 1024u;
+// A copy waits for the network, not for this: one request of 16 entries per
+// 100 ms from each server that copies.
+constexpr auto kTreeRequestMinInterval = std::chrono::milliseconds(100);
+constexpr auto kTreePumpInterval = std::chrono::milliseconds(50);
+// Asks beyond the last reported height this often while a copy runs, and for a
+// while after, so the head does not trail by a digest interval.
+constexpr uint64_t kTreeProbeIntervalMs = 1000;
+constexpr uint64_t kTreeProbeAfterEntryMs = 60'000;
+// Blocks a server may trail and still count as current.
+constexpr uint64_t kTreeCurrentSlack = 2;
 // Chunk data bytes: one chunk is one datagram on the backbone.
 constexpr std::size_t kTreeChunkBytes = 16 * 1024;
 // Largest entry accepted, and the reassembly budget across all senders.
@@ -212,6 +222,7 @@ GossipService::GossipService(asio::io_context& io, uint16_t port,
     , storage_{storage}
     , crypto_{crypto}
     , port_{port}
+    , tree_pump_timer_{io}
 {
     // Tracked #7: kernel-default buffers (~212 KiB rcv on Linux) drop
     // concurrent ~110 KiB evidence bursts wholesale, so the service owns its
@@ -373,6 +384,7 @@ void GossipService::on_stop() {
 
     backbone_alive_->store(false);
     gossip_timer_.cancel();
+    tree_pump_timer_.cancel();
     presence_timer_.cancel();
     save_dns_replica();
     save_account_replica();
@@ -3733,6 +3745,20 @@ void GossipService::handle_sync_digest(const asio::ip::udp::endpoint& sender,
 
         // Records are pulled only from Tier 1. A Tier 2 digest is status.
         if (!sender_tier1) return;
+        if (page->stream == kTreeSyncStream) {
+            // One origin, so one page. A member without a block reports 0.
+            const auto tree = page->origins.find(std::string(kTreeSyncOrigin));
+            std::set<std::string> members;
+            for (const auto& p : backbone_targets(true)) members.insert(p.pubkey);
+            {
+                std::lock_guard lock(tree_pump_mutex_);
+                tree_pump_.keep_peers(members);
+                tree_pump_.note_peer(sender_pubkey,
+                                     tree != page->origins.end() ? tree->second.max_seq : 0);
+            }
+            arm_tree_pump();
+            return;
+        }
         const auto requests = replica->plan_catch_up(page->origins);
         const auto peer = find_peer_by_pubkey(sender_pubkey);
         if (requests.empty() || !peer) return;
@@ -3770,10 +3796,21 @@ void GossipService::handle_sync_request(const asio::ip::udp::endpoint& sender,
             return;
         }
 
+        if (stream == kTreeSyncStream && !is_tier1(sender_pubkey) &&
+            !(tree_candidate_ && tree_candidate_(sender_pubkey))) {
+            deny_sync(sender, sender_pubkey, "SyncRequest",
+                      "the tree is served to Tier 1 and to the servers a plan seats next");
+            return;
+        }
+
         const auto now = std::chrono::steady_clock::now();
         const auto rate_key = stream + "|" + sender_pubkey;
+        const std::chrono::steady_clock::duration min_interval =
+            stream == kTreeSyncStream
+                ? std::chrono::steady_clock::duration(kTreeRequestMinInterval)
+                : std::chrono::steady_clock::duration(kSyncRequestMinInterval);
         if (auto it = sync_request_served_.find(rate_key);
-            it != sync_request_served_.end() && now - it->second < kSyncRequestMinInterval) {
+            it != sync_request_served_.end() && now - it->second < min_interval) {
             return;
         }
         const auto peer = find_peer_by_pubkey(sender_pubkey);
@@ -4351,13 +4388,17 @@ nlohmann::json GossipService::tree_sync_status() const {
 
 void GossipService::set_tree_role(bool holds_tree) {
     if (holds_tree) {
+        tree_copying_.store(false);
         if (tree_role_active_.exchange(true)) return;
+        arm_tree_pump();
         // The pool directory may have been deleted while this server held no
         // tree; reconstruction starts a new, empty pool generation.
         if (!tree_transfer_retired_.load()) reconstruct_transfer_pool();
         return;
     }
     tree_role_active_.store(false);
+    tree_copying_.store(false);
+    tree_head_.store(0);
     {
         std::lock_guard lock(transfer_mutex_);
         pool_has_uncertain_write_ = false;
@@ -4394,7 +4435,9 @@ void GossipService::enable_tree_stream(
 }
 
 void GossipService::offer_tree_height(uint64_t height) {
-    if (!tree_replica_ || height == 0 || !tree_role_active_.load()) return;
+    if (!tree_replica_ || height == 0 || !takes_tree_entries()) return;
+    uint64_t head = tree_head_.load();
+    while (head < height && !tree_head_.compare_exchange_weak(head, height)) {}
     // The payload stays empty: entries are read from the tree log on demand,
     // so the index costs a few dozen bytes per height.
     const auto result = tree_replica_->offer(
@@ -4403,6 +4446,89 @@ void GossipService::offer_tree_height(uint64_t height) {
         spdlog::warn("[{}] tree sync index is full at {} heights; height {} is not offered",
                      name(), kTreeReplicaMaxEntries, height);
     }
+}
+
+void GossipService::set_tree_copying(bool copying) {
+    tree_copying_.store(copying);
+    if (copying) {
+        arm_tree_pump();
+    } else if (!tree_role_active_.load()) {
+        tree_head_.store(0);
+        if (tree_replica_) tree_replica_->clear();
+    }
+}
+
+bool GossipService::tree_copy_complete(std::size_t members) const {
+    const std::size_t faults = security::constants::max_byzantine_faults(members);
+    std::lock_guard lock(tree_pump_mutex_);
+    return tree_pump_.peers_at(0) > faults &&
+           tree_head_.load() + kTreeCurrentSlack >= tree_pump_.common_height(faults);
+}
+
+bool GossipService::tree_behind(std::size_t members) const {
+    const std::size_t faults = security::constants::max_byzantine_faults(members);
+    std::lock_guard lock(tree_pump_mutex_);
+    return tree_head_.load() + kTreeCurrentSlack < tree_pump_.common_height(faults);
+}
+
+bool GossipService::tree_held_by_quorum(uint64_t height, std::size_t members) const {
+    std::lock_guard lock(tree_pump_mutex_);
+    return tree_pump_.peers_at(height) >= security::constants::consensus_quorum(members);
+}
+
+void GossipService::ask_for_tree_entries(const GossipPeer& peer, uint64_t since) {
+    const std::vector<sync::CatchUpRequest> requests{{std::string(kTreeSyncOrigin), since}};
+    const auto packed = json::to_msgpack(sync::encode_catch_up(kTreeSyncStream, requests));
+    (void)send_backbone_packet(peer, GossipMsgType::SyncRequest,
+                               std::vector<uint8_t>(packed.begin(), packed.end()));
+}
+
+void GossipService::arm_tree_pump() {
+    asio::post(tree_pump_timer_.get_executor(), [this, alive = backbone_alive_] {
+        if (!alive->load() || tree_pump_armed_) return;
+        tree_pump_armed_ = true;
+        run_tree_pump();
+    });
+}
+
+void GossipService::run_tree_pump() {
+    if (!tree_replica_ || !takes_tree_entries()) {
+        tree_pump_armed_ = false;
+        return;
+    }
+    const auto targets = backbone_targets(true);
+    std::set<std::string> members;
+    for (const auto& p : targets) members.insert(p.pubkey);
+    const uint64_t head = tree_head_.load();
+    const uint64_t now = steady_ms();
+    std::vector<sync::CatchUpPump::Ask> asks;
+    bool behind = false;
+    {
+        std::lock_guard lock(tree_pump_mutex_);
+        tree_pump_.keep_peers(members);
+        asks = tree_pump_.plan(head, now);
+        behind = tree_pump_.common_height(0) > head;
+    }
+    for (const auto& ask : asks) {
+        const auto peer = std::find_if(targets.begin(), targets.end(),
+                                       [&](const GossipPeer& p) { return p.pubkey == ask.peer; });
+        if (peer != targets.end()) ask_for_tree_entries(*peer, ask.since);
+    }
+    if (behind || tree_copying_.load()) tree_probe_until_ms_ = now + kTreeProbeAfterEntryMs;
+    const bool probing = now < tree_probe_until_ms_;
+    if (!behind && probing && !targets.empty() &&
+        now - tree_probe_last_ms_ >= kTreeProbeIntervalMs) {
+        tree_probe_last_ms_ = now;
+        ask_for_tree_entries(targets[tree_probe_next_++ % targets.size()], head);
+    }
+    if (!behind && !probing) {
+        tree_pump_armed_ = false;
+        return;
+    }
+    tree_pump_timer_.expires_after(kTreePumpInterval);
+    tree_pump_timer_.async_wait([this](const asio::error_code& ec) {
+        if (!ec) run_tree_pump();
+    });
 }
 
 void GossipService::serve_tree_entries(const GossipPeer& peer, uint64_t since) {
@@ -4443,7 +4569,7 @@ void GossipService::handle_tree_log_sync(const asio::ip::udp::endpoint& sender,
         return;
     }
     // Only a Tier 1 member keeps a tree log; a Tier 2 server takes no entry.
-    if (!tree_role_active_.load()) return;
+    if (!takes_tree_entries()) return;
     if (!tree_assembler_ || !tree_entry_sink_) return;
     const auto doc = json::from_msgpack(payload, payload + payload_len, true, false);
     const auto chunk = sync::decode_entry_chunk(doc, kTreeMaxEntryBytes);
@@ -4453,6 +4579,8 @@ void GossipService::handle_tree_log_sync(const asio::ip::udp::endpoint& sender,
     }
     if (auto entry = tree_assembler_->add(sender_pubkey, *chunk, steady_ms())) {
         tree_entry_sink_(std::move(*entry));
+        std::lock_guard lock(tree_pump_mutex_);
+        tree_pump_.note_entry(sender_pubkey, chunk->seq, steady_ms());
     }
 }
 

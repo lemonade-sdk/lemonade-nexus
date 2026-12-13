@@ -351,6 +351,14 @@ void StorageKeyService::tick(uint64_t now_ms) {
             return entry.first.first < epoch;
         });
     }
+    // The limits are per target epoch. An epoch that outlives its target keeps
+    // the same rate instead of turning them into limits for its whole life.
+    std::erase_if(unlock_budgets_, [now_ms](const auto& entry) {
+        return now_ms - entry.second.since_ms >= constants::kStorageUnlockBudgetMs;
+    });
+    std::erase_if(seen_requests_, [now_ms](const auto& entry) {
+        return now_ms - entry.second >= constants::kStorageRememberedRequestMs;
+    });
     data_keys_->tick(now_ms);
 }
 
@@ -1011,6 +1019,9 @@ void StorageKeyService::persist_records() {
         }
         document["unproven"] = std::move(unproven);
     }
+    // The selection that set it is not kept, and every voter derives the next
+    // rotation from it.
+    document["boundary_epoch"] = chain_.last_boundary_epoch.underlying();
     // The epoch chain these records belong to (see bind_chain()).
     if (const auto& chain = chain_identity_.has_value() ? chain_identity_ : stored_chain_) {
         document["chain"] = crypto::to_hex(*chain);
@@ -1048,6 +1059,12 @@ bool StorageKeyService::load_records() {
         }
         std::copy(bytes.begin(), bytes.end(), chain.begin());
         stored_chain_ = chain;
+    }
+    if (document.contains("boundary_epoch")) {
+        if (!document["boundary_epoch"].is_number_unsigned()) {
+            return false;
+        }
+        chain_.last_boundary_epoch = EpochId{document["boundary_epoch"].get<uint64_t>()};
     }
     struct Stored {
         StorageRecord record;
@@ -1881,7 +1898,8 @@ void StorageKeyService::on_unlock_request(const StorageUnlockRequestMsg& request
     // verifications and remembered digests one requester can cost this
     // holder. A failed answer spends only the second, so a server whose
     // evidence fails after a restart can still unlock once it passes.
-    auto& budget = unlock_budgets_[{epoch, request.requester}];
+    auto& budget =
+        unlock_budgets_.try_emplace({epoch, request.requester}, UnlockBudget{now_ms_}).first->second;
     if (budget.served >= constants::kStorageUnlocksPerRequesterPerEpoch ||
         budget.challenged >= constants::kStorageUnlockAttemptsPerRequesterPerEpoch ||
         pending_unlocks_.size() >= constants::kStorageMaxPendingUnlocks ||
@@ -1900,7 +1918,7 @@ void StorageKeyService::on_unlock_request(const StorageUnlockRequestMsg& request
         drop(StorageDrop::BudgetExceeded);
         return;
     }
-    seen_requests_.insert(request_digest);
+    seen_requests_.emplace(request_digest, now_ms_);
     ++budget.challenged;
     pending_unlocks_.insert_or_assign(
         request.requester,
@@ -1964,7 +1982,9 @@ void StorageKeyService::on_verdict(const AttestationVerdict& verdict) {
     message.holder_id = own->holder_id;
     message.sealed_partial = std::move(*sealed);
     ++partials_sent_;
-    ++unlock_budgets_[{pending.request.epoch, pending.request.requester}].served;
+    ++unlock_budgets_
+          .try_emplace({pending.request.epoch, pending.request.requester}, UnlockBudget{now_ms_})
+          .first->second.served;
     (void)router_.send(pending.request.requester,
                        router_.compose(SecurityMessageKind::StorageUnlockPartial, message,
                                        pending.request.epoch));

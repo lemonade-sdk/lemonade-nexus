@@ -9,9 +9,12 @@
 ///
 /// The role follows finalized epoch membership, never local configuration:
 ///   - Member: the server loads the tree and starts the tree services.
-///   - NonMember: the server stops them and deletes its tree files. Finalized
-///     state names the current epoch, so a server that is a non-member now
-///     has seen its last epoch as a member end.
+///   - Candidate: the finalized plan seats the server next. It copies the tree
+///     and serves nothing, so it holds the whole tree when its epoch begins.
+///   - NonMember: the server stops them and deletes its tree files once a
+///     quorum of members holds the whole tree. Finalized state names the
+///     current epoch, so a server that is a non-member now has seen its last
+///     epoch as a member end.
 ///   - Unknown (before Epoch 1 activates, or before the persisted epoch state
 ///     verifies): the server holds no tree role and serves no tree, but it
 ///     deletes nothing. Unknown is not evidence that the server left Tier 1.
@@ -31,6 +34,9 @@ enum class MembershipView : uint8_t {
     Unknown,
     Member,
     NonMember,
+    /// Not a member of the current epoch, and named by the finalized plan for
+    /// the next one.
+    Candidate,
 };
 
 enum class TreeRoleState : uint8_t {
@@ -38,8 +44,11 @@ enum class TreeRoleState : uint8_t {
     Pending,
     /// A current Tier 1 member: the tree is loaded and served.
     Tier1,
-    /// Not a current Tier 1 member: no tree, and the tree files are deleted.
+    /// Not a current Tier 1 member: no tree is served. The files are deleted
+    /// as soon as Hooks::may_purge allows it.
     Tier2,
+    /// Named for the next epoch: the tree is being copied and not served.
+    Copying,
 };
 
 [[nodiscard]] std::string_view tree_role_state_name(TreeRoleState state);
@@ -57,6 +66,13 @@ public:
         std::function<void()> leave;
         /// Delete the tree files (best-effort overwrite, then remove).
         std::function<void()> purge;
+        /// Open the tree to copy it, without serving it. Return false to try
+        /// again on the next update. Unset copies nothing before the seat.
+        std::function<bool()> prepare = {};
+        /// Whether enough members hold the whole tree, so this server's copy
+        /// is not needed any more. Asked again on every update until it says
+        /// yes. Unset deletes at once.
+        std::function<bool()> may_purge = {};
     };
 
     explicit TreeRole(Hooks hooks);
@@ -81,7 +97,10 @@ public:
 
 private:
     Hooks hooks_;
+    void purge_when_allowed();
+
     std::atomic<TreeRoleState> state_{TreeRoleState::Pending};
+    bool purge_due_{false};
 };
 
 }  // namespace nexus::tree

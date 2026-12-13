@@ -1469,7 +1469,53 @@ void SecurityDriver::run_epoch_cadence(uint64_t now_ms) {
     // Selection now waits on two commitments in order: the finalized
     // eligibility state, then the finalized plan derived from it. Both travel
     // through maybe_propose; nothing here prepares anything locally.
+    maybe_end_aborted_attempt(now_ms);
+    maybe_restart_selection(now_ms);
     note_boundary_hold();
+}
+
+void SecurityDriver::maybe_end_aborted_attempt(uint64_t now_ms) {
+    // Failed final checks abort this member's transition while its plan stays
+    // set, and a set plan blocks every later attempt.
+    const EpochTransition* transition = runtime_.epochs()->transition();
+    if (!plan_.has_value() || transition == nullptr ||
+        transition->phase != EpochTransitionPhase::Aborted) {
+        aborted_since_ms_.reset();
+        return;
+    }
+    if (!aborted_since_ms_.has_value()) {
+        aborted_since_ms_ = now_ms;
+    }
+    if (now_ms - *aborted_since_ms_ < constants::kBoundaryRecoverySeconds * 1000) {
+        return;
+    }
+    // One member's failed checks are not a mesh fact, so they exclude nobody:
+    // the members must derive one replacement plan.
+    aborted_since_ms_.reset();
+    runtime_.authority().abandon_dkg();
+    pending_dkg_.reset();
+    abandon_boundary("final readiness failed on this server; the attempt is replaced");
+}
+
+void SecurityDriver::maybe_restart_selection(uint64_t now_ms) {
+    const EpochTransition* transition = runtime_.epochs()->transition();
+    const bool attempt = plan_.has_value() ||
+                         (transition != nullptr &&
+                          transition->phase != EpochTransitionPhase::Aborted);
+    const uint64_t since = std::max(boundary_abandoned_ms_, eligibility_finalized_ms_);
+    if (attempt || (boundary_failed_.empty() && eligibility_.finalized() == nullptr) ||
+        now_ms - since < constants::kBoundaryRecoverySeconds * 1000) {
+        return;
+    }
+    // The facts can also change after the state is finalized, and no plan
+    // follows from a state that no longer holds. Every member goes back to the
+    // first stage.
+    spdlog::info("[security] no plan for {} seconds; the {} node(s) this boundary excluded are "
+                 "eligible again, and eligibility is finalized again",
+                 constants::kBoundaryRecoverySeconds, boundary_failed_.size());
+    boundary_failed_.clear();
+    eligibility_.clear_finalization();
+    hold_logged_epoch_.reset();
 }
 
 void SecurityDriver::note_boundary_hold() {
@@ -1745,7 +1791,7 @@ std::optional<NextEpochPlan> SecurityDriver::derive_plan() const {
     return plan;
 }
 
-std::optional<CandidateReadiness> SecurityDriver::derive_readiness() const {
+std::optional<CandidateReadiness> SecurityDriver::derive_readiness(bool require_fresh) const {
     const EpochManager* epochs = runtime_.epochs();
     if (epochs == nullptr || !plan_.has_value() || epochs->transition() == nullptr ||
         epochs->transition()->phase != EpochTransitionPhase::GeneratingAuthorityKey) {
@@ -1781,7 +1827,8 @@ std::optional<CandidateReadiness> SecurityDriver::derive_readiness() const {
         // set is not proposable until re-attestation renews it.
         const auto seen = final_verdict_ms_.find(node);
         if (seen == final_verdict_ms_.end() ||
-            now_ms_ - seen->second > constants::kFinalAttestMaxAgeSeconds * 1000) {
+            (require_fresh &&
+             now_ms_ - seen->second > constants::kFinalAttestMaxAgeSeconds * 1000)) {
             return std::nullopt;
         }
         // A selected node from outside the current epoch must have proved it
@@ -1854,6 +1901,20 @@ Digest SecurityDriver::plan_stage_digest() const {
     return plan.has_value() ? next_epoch_plan_digest(*plan) : Digest{};
 }
 
+std::optional<uint32_t> SecurityDriver::plan_attempt_for(const Digest& digest) const {
+    if (plan_stage_digest() == Digest{}) {
+        return std::nullopt;
+    }
+    auto plan = derive_plan();
+    for (uint32_t lead = 0; plan.has_value() && lead <= constants::kMaxPlanAttemptLead; ++lead) {
+        plan->attempt = plans_committed_ + lead;
+        if (next_epoch_plan_digest(*plan) == digest) {
+            return plan->attempt;
+        }
+    }
+    return std::nullopt;
+}
+
 Digest SecurityDriver::pending_plan_digest() const {
     return epoch_aged(now_ms_) ? plan_stage_digest() : Digest{};
 }
@@ -1868,14 +1929,10 @@ Digest SecurityDriver::pending_readiness_digest() const {
 
 Digest SecurityDriver::eligibility_stage_digest() const {
     const EpochManager* epochs = runtime_.epochs();
-    if (phase_ != DriverPhase::Active || epochs == nullptr) {
+    if (phase_ != DriverPhase::Active || epochs == nullptr || plan_.has_value()) {
         return Digest{};
     }
-    // Only before a transition exists, and only once. A finalized state is
-    // not proposed again.
-    if (eligibility_.finalized() != nullptr) {
-        return Digest{};
-    }
+    // Only before a transition exists.
     if (epochs->transition() != nullptr &&
         epochs->transition()->phase != EpochTransitionPhase::Aborted) {
         return Digest{};
@@ -1888,7 +1945,12 @@ Digest SecurityDriver::pending_eligibility_digest() const {
     // epoch clock, and a member that is un-aged by its own clock still has to
     // vote for and recognize the stage the aged members commit, or it misses
     // the boundary and its silence fails the attempt.
-    return epoch_aged(now_ms_) ? eligibility_stage_digest() : Digest{};
+    // A member that holds a finalized state proposes the plan, not the state
+    // again. It still votes for that state: a member that restarted inside the
+    // boundary lost it, and one commit brings both to the same stage.
+    return epoch_aged(now_ms_) && eligibility_.finalized() == nullptr
+               ? eligibility_stage_digest()
+               : Digest{};
 }
 
 bool SecurityDriver::accepts_transition(const Digest& transitions_digest) const {
@@ -1907,6 +1969,9 @@ bool SecurityDriver::accepts_transition(const Digest& transitions_digest) const 
         if (pending != Digest{} && transitions_digest == pending) {
             return true;
         }
+    }
+    if (plan_attempt_for(transitions_digest).has_value()) {
+        return true;
     }
     if (refused_transition_logged_ != transitions_digest) {
         // Once per foreign digest: which stage this node holds instead is what
@@ -2140,6 +2205,7 @@ void SecurityDriver::on_commits(const std::vector<ConsensusCommit>& commits) {
                                    .height = commit.height,
                                    .state_root = commit.proposed_state_root,
                                    .next_epoch = epochs->current().id + 1});
+            eligibility_finalized_ms_ = now_ms_;
             if (on_eligibility_finalized_) {
                 if (const auto pool = eligibility_.frozen_pool(epochs->current().id + 1)) {
                     on_eligibility_finalized_(*eligibility_.finalized(), *pool);
@@ -2147,15 +2213,20 @@ void SecurityDriver::on_commits(const std::vector<ConsensusCommit>& commits) {
             }
             continue;
         }
-        const Digest plan = plan_stage_digest();
-        if (plan != Digest{} && commit.transitions_digest == plan) {
+        if (const auto attempt = plan_attempt_for(commit.transitions_digest)) {
+            plans_committed_ = *attempt;
             on_plan_committed(commit);
             continue;
         }
-        const Digest readiness = pending_readiness_digest();
-        if (readiness != Digest{} && commit.transitions_digest == readiness) {
-            on_readiness_committed(commit);
-            continue;
+        if (!readiness_.has_value()) {
+            // The quorum verified fresh proofs when it voted. This node's own
+            // may have passed the age since; the set is final all the same.
+            const auto readiness = derive_readiness(false);
+            if (readiness.has_value() &&
+                commit.transitions_digest == candidate_readiness_digest(*readiness)) {
+                on_readiness_committed(commit);
+                continue;
+            }
         }
         const Digest handoff = pending_handoff_digest();
         if (handoff != Digest{} && commit.transitions_digest == handoff) {
@@ -2312,7 +2383,7 @@ void SecurityDriver::maybe_renew_final_attestation() {
 }
 
 void SecurityDriver::on_readiness_committed(const ConsensusCommit& commit) {
-    auto readiness = derive_readiness();
+    auto readiness = derive_readiness(false);
     if (!readiness.has_value()) {
         return;
     }
@@ -2335,6 +2406,7 @@ void SecurityDriver::broadcast_proof(SecurityMessageKind kind, SecurityBody body
 
 void SecurityDriver::abandon_boundary(const char* reason) {
     spdlog::info("[security] boundary abandoned: {}", reason);
+    boundary_abandoned_ms_ = now_ms_;
     dkg_outbox_.reset();
     plan_.reset();
     readiness_.reset();
@@ -2916,6 +2988,9 @@ void SecurityDriver::on_candidate_sync_response(const SyncResponse& response,
     }
     if (response.high_qc.height < adoption_->plan.checkpoint_height) {
         return;  // Certified, but before the plan's checkpoint: keep syncing.
+    }
+    if (config_.candidate_holds_state && !config_.candidate_holds_state()) {
+        return;  // The tree is not copied yet: ask again and claim nothing.
     }
     adoption_->state_synced = true;
     adoption_->verified_qc = response.high_qc;

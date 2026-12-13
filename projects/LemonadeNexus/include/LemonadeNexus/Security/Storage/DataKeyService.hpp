@@ -155,7 +155,7 @@ private:
     struct WrappedKeyFile {
         crypto::StorageWrappedDataKey wrapped;
     };
-    enum class Target : uint8_t { Current, Replacement };
+    enum class Target : uint8_t { Current, Replacement, KeptRewrap };
     struct Attempt {
         Target target = Target::Current;
         crypto::StorageWrappedDataKey wrapped;
@@ -177,6 +177,10 @@ private:
     void create(uint64_t now_ms);
     [[nodiscard]] bool commit_staged();
     void discard_staged();
+    /// Moves the kept rewrap that just opened the DEK into data-key.json.
+    void adopt_kept_rewrap();
+    /// `key` is the current S, or the retiring one while it is live.
+    [[nodiscard]] bool live_storage_key(const StoragePointBytes& key) const;
     void maintain_claim(uint64_t now_ms);
     [[nodiscard]] bool claimed(const crypto::StorageWrappedDataKey& wrapped) const;
     void start_attempt(const StorageFinalPlan& plan, const Digest& plan_digest, bool verify_only,
@@ -214,6 +218,10 @@ private:
     /// committed as soon as it verifies; otherwise it is a replacement the
     /// vault commits.
     bool next_rewrap_ = false;
+    /// A staged rewrap found on disk at start: the same DEK as wrapped_, and
+    /// the only way to it once the S that wrapped_ names has ended. Held while
+    /// the data key is locked.
+    std::optional<crypto::StorageWrappedDataKey> kept_rewrap_;
 
     /// The last claim this server signed and when it was last sent.
     std::optional<StorageWrapClaim> claim_;

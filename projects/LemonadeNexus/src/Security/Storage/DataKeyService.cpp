@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 namespace nexus::security {
 
@@ -101,16 +102,15 @@ void DataKeyService::maintain_claim(uint64_t now_ms) {
         if (next_wrapped_.has_value()) {
             wraps.push_back(wrap_ref(*next_wrapped_));
         }
+        if (kept_rewrap_.has_value()) {
+            wraps.push_back(wrap_ref(*kept_rewrap_));
+        }
     }
     // Only wraps on a live S can be claimed. A committed wrap whose S already
     // ended opens nothing, so a staged rewrap is claimed without it.
     const auto& chain = service_.chain();
-    std::erase_if(wraps, [&](const StorageWrapRef& wrap) {
-        const bool current = chain.current.has_value() &&
-                             wrap.storage_public_key == chain.current->storage_public_key;
-        const bool retiring = chain.retiring.has_value() && service_.retiring_live() &&
-                              wrap.storage_public_key == chain.retiring->storage_public_key;
-        return !current && !retiring;
+    std::erase_if(wraps, [this](const StorageWrapRef& wrap) {
+        return !live_storage_key(wrap.storage_public_key);
     });
     if (wraps.empty()) {
         return;
@@ -232,10 +232,22 @@ bool DataKeyService::store(const crypto::StorageWrappedDataKey& wrapped) {
 bool DataKeyService::load() {
     std::error_code ec;
     if (std::filesystem::exists(next_path_, ec)) {
-        // A replacement or a rewrap that was never committed. The current
-        // wrapped key and the files under it still stand.
-        spdlog::info("[storage] discarding an uncommitted staged data key");
-        std::filesystem::remove(next_path_, ec);
+        std::ifstream staged(next_path_, std::ios::binary);
+        std::ostringstream text;
+        text << staged.rdbuf();
+        const json j = json::parse(text.str(), nullptr, false);
+        auto rewrap = j.is_object() && j.value("rewrap", json{}) == true
+                          ? decode_wrapped(text.str())
+                          : std::nullopt;
+        if (rewrap.has_value()) {
+            std::lock_guard lock(mutex_);
+            kept_rewrap_ = std::move(*rewrap);
+        } else {
+            // A replacement that was never committed. The current wrapped key
+            // and the files under it still stand.
+            spdlog::info("[storage] discarding an uncommitted staged data key");
+            std::filesystem::remove(next_path_, ec);
+        }
     }
     std::ifstream in(path_, std::ios::binary);
     if (!in) {
@@ -263,6 +275,32 @@ void DataKeyService::request_verification() {
         return attempt.target == Target::Current && attempt.verify_only;
     });
     next_attempt_ms_ = now_ms_;
+}
+
+bool DataKeyService::live_storage_key(const StoragePointBytes& key) const {
+    const auto& chain = service_.chain();
+    return (chain.current.has_value() && key == chain.current->storage_public_key) ||
+           (chain.retiring.has_value() && service_.retiring_live() &&
+            key == chain.retiring->storage_public_key);
+}
+
+void DataKeyService::adopt_kept_rewrap() {
+    std::optional<crypto::StorageWrappedDataKey> kept;
+    {
+        std::lock_guard lock(mutex_);
+        kept = std::exchange(kept_rewrap_, std::nullopt);
+    }
+    if (!kept.has_value() || !store(*kept)) {
+        // The staged file stays; the next start unlocks through it again.
+        spdlog::warn("[storage] the staged rewrap opened the data key but could not replace "
+                     "data-key.json");
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::remove(next_path_, ec);
+    spdlog::info("[storage] data-key.json named an S that ended; the staged rewrap under S {} "
+                 "replaces it",
+                 short_hex(kept->storage_public_key));
 }
 
 bool DataKeyService::begin_replacement() {
@@ -511,7 +549,16 @@ void DataKeyService::tick(uint64_t now_ms) {
     }
 
     // Locked: unlock under the plan whose S the wrapped key names, once this
-    // server's claim of that wrap is finalized.
+    // server's claim of that wrap is finalized. When that S has ended, a kept
+    // rewrap under a live S opens the same DEK.
+    Target target = Target::Current;
+    if (!live_storage_key(wrapped->storage_public_key)) {
+        std::lock_guard lock(mutex_);
+        if (kept_rewrap_.has_value() && live_storage_key(kept_rewrap_->storage_public_key)) {
+            wrapped = kept_rewrap_;
+            target = Target::KeptRewrap;
+        }
+    }
     const StorageFinalPlan* plan = nullptr;
     Digest plan_digest{};
     if (wrapped->storage_public_key == chain.current->storage_public_key) {
@@ -536,7 +583,7 @@ void DataKeyService::tick(uint64_t now_ms) {
     set_state(DataKeyState::Locked);
     maintain_claim(now_ms);
     if (!attempt_.has_value() && now_ms >= next_attempt_ms_ && claimed(*wrapped)) {
-        start_attempt(*plan, plan_digest, false, now_ms);
+        start_attempt(*plan, plan_digest, false, now_ms, target);
     }
 }
 
@@ -581,7 +628,14 @@ bool DataKeyService::rewrap() {
     std::filesystem::create_directories(next_path_.parent_path(), ec);
     // Staged beside the stored key, as for a replacement: data-key.json keeps
     // the old wrap until the new one verifies through the holders.
-    if (!wrapped.ok() || !write_durable(next_path_, encode_wrapped(*wrapped.value))) {
+    // The mark tells load() that this wrap holds the same DEK, so a restart
+    // before the commit keeps it.
+    json staged;
+    if (wrapped.ok()) {
+        staged = json::parse(encode_wrapped(*wrapped.value));
+        staged["rewrap"] = true;
+    }
+    if (!wrapped.ok() || !write_durable(next_path_, staged.dump())) {
         spdlog::warn("[storage] the data key could not be rewrapped");
         return false;
     }
@@ -616,7 +670,9 @@ void DataKeyService::start_attempt(const StorageFinalPlan& plan, const Digest& p
     std::optional<crypto::StorageWrappedDataKey> wrapped;
     {
         std::lock_guard lock(mutex_);
-        wrapped = target == Target::Replacement ? next_wrapped_ : wrapped_;
+        wrapped = target == Target::Replacement  ? next_wrapped_
+                  : target == Target::KeptRewrap ? kept_rewrap_
+                                                 : wrapped_;
     }
     if (!wrapped.has_value()) {
         return;
@@ -807,6 +863,19 @@ void DataKeyService::complete_attempt(Attempt attempt, bool live) {
     }
     if (!verify_only) {
         spdlog::info("[storage] data key unlocked through the holders");
+        if (target == Target::KeptRewrap) {
+            adopt_kept_rewrap();
+        } else {
+            // The stored key opened. A kept rewrap is redundant; its file goes,
+            // or the next rewrap replaces it when S rotated.
+            std::lock_guard lock(mutex_);
+            const auto& current = service_.chain().current;
+            if (std::exchange(kept_rewrap_, std::nullopt).has_value() && current.has_value() &&
+                attempt_wrapped_key == current->storage_public_key) {
+                std::error_code ec;
+                std::filesystem::remove(next_path_, ec);
+            }
+        }
         set_state(DataKeyState::Unlocked);
     }
 }

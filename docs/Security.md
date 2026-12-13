@@ -83,9 +83,14 @@ or a peer's word (`Tree/TreeRole.hpp`):
   server named, and no tree data (`Api/TreeRouteGate.hpp`). It runs no tree
   replication, no record transfer pool, and no tree log, takes no replicated
   tree entry, and keeps no tree file.
-- **A server that leaves Tier 1** closes the gate, stops those services, and
-  deletes its tree copy in the tick in which finalized state shows that its
-  last epoch ended. Each file under `data/tree/` is overwritten with zeros,
+- **A server that the finalized plan seats next** copies the tree from Tier 1
+  before its epoch begins and serves none of it. Tier 1 serves the log to
+  members and to these servers only.
+- **A server that leaves Tier 1** closes the gate and stops those services in
+  the tick in which finalized state shows that its last epoch ended. It
+  deletes its tree copy when a consensus quorum of members reports a log at
+  least as long as its own, so a change never removes the last full copies.
+  Each file under `data/tree/` is overwritten with zeros,
   flushed, and removed. This is best effort: a journaling or copy-on-write
   file system, snapshots, or SSD remapping can keep older blocks.
 - **A server whose membership is not known** (before Epoch 1 activates, or

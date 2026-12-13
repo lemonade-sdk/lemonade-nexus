@@ -385,6 +385,10 @@ void SecurityMeshService::refresh_members() {
         members = authority->members;
         epoch = authority->epoch;
         known = true;
+        if (const NextEpochPlan* plan = driver_.adopted_plan(); plan != nullptr) {
+            next_epoch = plan->next_epoch;
+            next_members = plan->selected;
+        }
     }
     std::lock_guard lock(members_mutex_);
     current_members_ = std::move(members);

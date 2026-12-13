@@ -193,6 +193,61 @@ TEST(TreeRoleTest, LostMembershipStopsServingButDeletesNothing) {
     EXPECT_EQ(probe.purges, 0);
 }
 
+TEST(TreeRoleTest, ALeavingServerKeepsItsCopyUntilEnoughMembersHoldTheTree) {
+    RoleProbe probe;
+    auto hooks = probe.hooks();
+    bool enough = false;
+    hooks.may_purge = [&] { return enough; };
+    TreeRole role{std::move(hooks)};
+    probe.role = &role;
+    role.update(MembershipView::Member, true);
+    role.update(MembershipView::NonMember, true);
+    role.update(MembershipView::NonMember, true);
+    // Closed at once, deleted later.
+    EXPECT_FALSE(role.holds_tree());
+    EXPECT_EQ(probe.leaves, 1);
+    EXPECT_EQ(probe.purges, 0);
+    enough = true;
+    role.update(MembershipView::NonMember, true);
+    role.update(MembershipView::NonMember, true);
+    EXPECT_EQ(probe.purges, 1);
+}
+
+TEST(TreeRoleTest, ACandidateCopiesTheTreeAndServesNothingUntilItsEpochBegins) {
+    RoleProbe probe;
+    auto hooks = probe.hooks();
+    int prepares = 0;
+    hooks.prepare = [&] { ++prepares; return true; };
+    hooks.may_purge = [] { return false; };
+    TreeRole role{std::move(hooks)};
+    probe.role = &role;
+    role.update(MembershipView::NonMember, true);
+    role.update(MembershipView::Candidate, false);
+    EXPECT_EQ(prepares, 0);
+    role.update(MembershipView::Candidate, true);
+    role.update(MembershipView::Candidate, true);
+    EXPECT_EQ(prepares, 1);
+    EXPECT_EQ(role.state(), TreeRoleState::Copying);
+    EXPECT_FALSE(role.holds_tree());
+    EXPECT_EQ(probe.purges, 0);
+    role.update(MembershipView::Member, true);
+    EXPECT_TRUE(role.holds_tree());
+    EXPECT_EQ(probe.enters, 1);
+}
+
+TEST(TreeRoleTest, ACandidateWhosePlanFailedClosesItsCopy) {
+    RoleProbe probe;
+    auto hooks = probe.hooks();
+    hooks.prepare = [] { return true; };
+    TreeRole role{std::move(hooks)};
+    probe.role = &role;
+    role.update(MembershipView::Candidate, true);
+    role.update(MembershipView::NonMember, true);
+    EXPECT_EQ(role.state(), TreeRoleState::Tier2);
+    EXPECT_EQ(probe.leaves, 1);
+    EXPECT_EQ(probe.purges, 1);
+}
+
 TEST(TreeRoleTest, ATier2ServerThatJoinsTier1EntersAgain) {
     RoleProbe probe;
     TreeRole role{probe.hooks()};

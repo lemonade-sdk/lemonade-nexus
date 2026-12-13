@@ -389,11 +389,12 @@ private:
     /// bounded by kStorageUnlocksPerRequesterPerEpoch. A failed or expired
     /// challenge counts as an attempt only.
     struct UnlockBudget {
+        uint64_t since_ms = 0;
         uint32_t challenged = 0;
         uint32_t served = 0;
     };
     std::map<std::pair<EpochId, NodeId>, UnlockBudget> unlock_budgets_;
-    std::set<Digest> seen_requests_;
+    std::map<Digest, uint64_t> seen_requests_;
     EpochId seen_epoch_{};
     uint64_t partials_sent_ = 0;
 
