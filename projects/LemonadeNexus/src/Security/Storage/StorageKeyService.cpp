@@ -351,11 +351,6 @@ void StorageKeyService::tick(uint64_t now_ms) {
             return entry.first.first < epoch;
         });
     }
-    // The limits are per target epoch. An epoch that outlives its target keeps
-    // the same rate instead of turning them into limits for its whole life.
-    std::erase_if(unlock_budgets_, [now_ms](const auto& entry) {
-        return now_ms - entry.second.since_ms >= constants::kStorageUnlockBudgetMs;
-    });
     std::erase_if(seen_requests_, [now_ms](const auto& entry) {
         return now_ms - entry.second >= constants::kStorageRememberedRequestMs;
     });
@@ -1898,10 +1893,11 @@ void StorageKeyService::on_unlock_request(const StorageUnlockRequestMsg& request
     // verifications and remembered digests one requester can cost this
     // holder. A failed answer spends only the second, so a server whose
     // evidence fails after a restart can still unlock once it passes.
-    auto& budget =
-        unlock_budgets_.try_emplace({epoch, request.requester}, UnlockBudget{now_ms_}).first->second;
-    if (budget.served >= constants::kStorageUnlocksPerRequesterPerEpoch ||
-        budget.challenged >= constants::kStorageUnlockAttemptsPerRequesterPerEpoch ||
+    auto& budget = unlock_budgets_[{epoch, request.requester}];
+    if (budget.served.spent(now_ms_, constants::kStorageUnlockServedRefillMs) >=
+            constants::kStorageUnlocksPerRequesterPerEpoch ||
+        budget.challenged.spent(now_ms_, constants::kStorageUnlockAttemptRefillMs) >=
+            constants::kStorageUnlockAttemptsPerRequesterPerEpoch ||
         pending_unlocks_.size() >= constants::kStorageMaxPendingUnlocks ||
         seen_requests_.size() >= constants::kStorageMaxRememberedRequests) {
         // A full replay set refuses rather than forgets: forgetting would
@@ -1913,13 +1909,13 @@ void StorageKeyService::on_unlock_request(const StorageUnlockRequestMsg& request
                                                               request.plan_digest, request_digest);
     const auto challenge = runtime_.attestation().create_challenge(
         request.requester, request.requester.bytes, IncarnationId(1), epoch,
-        AttestationPurpose::StorageUnlock, context);
+        AttestationPurpose::StorageUnlock, context, now_ms_);
     if (!challenge.has_value()) {
         drop(StorageDrop::BudgetExceeded);
         return;
     }
     seen_requests_.emplace(request_digest, now_ms_);
-    ++budget.challenged;
+    budget.challenged.spend();
     pending_unlocks_.insert_or_assign(
         request.requester,
         PendingUnlock{request, request_digest, context,
@@ -1982,9 +1978,7 @@ void StorageKeyService::on_verdict(const AttestationVerdict& verdict) {
     message.holder_id = own->holder_id;
     message.sealed_partial = std::move(*sealed);
     ++partials_sent_;
-    ++unlock_budgets_
-          .try_emplace({pending.request.epoch, pending.request.requester}, UnlockBudget{now_ms_})
-          .first->second.served;
+    unlock_budgets_[{pending.request.epoch, pending.request.requester}].served.spend();
     (void)router_.send(pending.request.requester,
                        router_.compose(SecurityMessageKind::StorageUnlockPartial, message,
                                        pending.request.epoch));

@@ -106,7 +106,7 @@ AttestationChallenge AttestationService::make_challenge(
 std::optional<AttestationChallenge> AttestationService::create_challenge(
     const NodeId& node, const crypto::Ed25519PublicKey& node_key,
     IncarnationId incarnation, EpochId epoch, AttestationPurpose purpose,
-    const Digest& context) {
+    const Digest& context, uint64_t now_ms) {
     // A final challenge with no bound context would recreate the reusable
     // attestation this binding exists to remove; an eligibility challenge with
     // a caller-chosen context would let the caller relabel one.
@@ -142,10 +142,11 @@ std::optional<AttestationChallenge> AttestationService::create_challenge(
         // separately (StorageKeyService), so a failed answer here never
         // spends the extraction budget, only this attempt bound.
         auto& used = storage_attempts_[{epoch, node}];
-        if (used >= constants::kStorageUnlockAttemptsPerRequesterPerEpoch) {
+        if (used.spent(now_ms, constants::kStorageUnlockAttemptRefillMs) >=
+            constants::kStorageUnlockAttemptsPerRequesterPerEpoch) {
             return std::nullopt;
         }
-        ++used;
+        used.spend();
         while (storage_attempts_.size() > 4 * constants::kStorageMaxPendingUnlocks) {
             storage_attempts_.erase(storage_attempts_.begin());
         }

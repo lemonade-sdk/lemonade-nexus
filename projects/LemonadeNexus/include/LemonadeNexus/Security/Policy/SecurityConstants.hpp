@@ -371,13 +371,20 @@ inline constexpr uint64_t kStorageResendMs = 5000;
 // epoch changes. kStorageUnlockAttemptsPerRequesterPerEpoch counts challenges
 // the holder issued, served or not: it bounds the evidence verifications one
 // requester can force and the request digests it can add to the replay set.
-// At the requester's retry cadence (5 s to 60 s backoff) it lasts about one
-// target epoch.
+// The requester's backoff grows to kStorageUnlockServedRefillMs, which stays
+// below both rates.
 inline constexpr uint32_t kStorageUnlocksPerRequesterPerEpoch = 8;
 inline constexpr uint32_t kStorageUnlockAttemptsPerRequesterPerEpoch = 64;
-// Both limits start again after this long, so they stay rates when an epoch
-// outlives its target.
+// Both limits are rates per this period, so an epoch that outlives its target
+// does not turn them into totals.
 inline constexpr uint64_t kStorageUnlockBudgetMs = kTargetEpochSeconds * 1000;
+// A spent unit returns after its share of the period. With one restart of the
+// count per period, the periods of two holders can be out of step, and a
+// requester then never finds t holders with a free unit at the same time.
+inline constexpr uint64_t kStorageUnlockServedRefillMs =
+    kStorageUnlockBudgetMs / kStorageUnlocksPerRequesterPerEpoch;
+inline constexpr uint64_t kStorageUnlockAttemptRefillMs =
+    kStorageUnlockBudgetMs / kStorageUnlockAttemptsPerRequesterPerEpoch;
 inline constexpr std::size_t kStorageMaxPendingUnlocks = 64;
 inline constexpr uint64_t kStorageUnlockPendingMs = 30'000;
 // Request digests a holder remembers per epoch to refuse replays.
