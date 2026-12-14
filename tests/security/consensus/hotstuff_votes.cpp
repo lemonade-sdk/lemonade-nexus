@@ -315,6 +315,30 @@ TEST(HotStuffViewSync, MemberRestartedBehindJoinsTheViewItsPeersTimeOutIn) {
     EXPECT_TRUE(store.calls.empty()) << "no safety write for a view change";
 }
 
+TEST(HotStuffViewSync, LedgersHoldOnlyTheViewWindow) {
+    Harness harness{4};
+    RecordingStore store;
+    HotStuffService member(harness.config_for(1), clone_key(harness.keys[1]), store);
+    member.sync_to_certified(0);
+    ASSERT_TRUE(member.synced());
+    const Digest qc = nexus::security::qc_digest(harness.genesis_qc());
+    const uint64_t window = constants::kMaxFutureViewDistance;
+    for (uint64_t i = 0; i < 10 * window; ++i) {
+        const View view = member.current_view();
+        (void)member.receive_vote(
+            harness.make_vote(0, view, 1, hotstuff_test::filled_digest(0x77)));
+        for (const std::size_t from : {0, 2, 3}) {
+            (void)member.receive_timeout(harness.make_timeout(from, view, qc));
+        }
+        ASSERT_GT(member.current_view(), view);
+    }
+    EXPECT_LE(member.ledger_views(), 2 * (window + 2));
+
+    // A dropped view stays refused, and its entry does not come back.
+    EXPECT_EQ(std::get<ConsensusFailure>(member.receive_timeout(harness.make_timeout(0, 1, qc))),
+              ConsensusFailure::StaleView);
+}
+
 }  // namespace
 
 TEST_F(HotStuffVotes, VotesOutsideTheViewWindowAreRefusedBeforeSignatureWork) {

@@ -159,6 +159,19 @@ std::optional<ConsensusFailure> HotStuffService::view_window_failure(View view) 
     return std::nullopt;
 }
 
+void HotStuffService::prune_view_ledgers() {
+    // view_window_failure refuses every vote for these views as StaleView, so
+    // nothing reads the entries again.
+    const View window = constants::kMaxFutureViewDistance;
+    if (current_view_ <= window) return;
+    const View floor = current_view_.underlying() - window.underlying();
+    votes_by_view_.erase(votes_by_view_.begin(), votes_by_view_.lower_bound(floor));
+    timeouts_by_view_.erase(timeouts_by_view_.begin(), timeouts_by_view_.lower_bound(floor));
+    formed_tcs_.erase(formed_tcs_.begin(), formed_tcs_.lower_bound(floor));
+    formed_qcs_.erase(formed_qcs_.begin(),
+                      formed_qcs_.lower_bound(std::make_tuple(floor, Height{}, Digest{})));
+}
+
 std::size_t HotStuffService::pending_count() const {
     std::size_t count = 0;
     for (const auto& [digest, record] : blocks_) {
@@ -487,6 +500,7 @@ std::variant<std::monostate, QuorumCertificate, ConsensusFailure> HotStuffServic
         return ConsensusFailure::InvalidSignature;
     }
 
+    prune_view_ledgers();
     auto& ledger = votes_by_view_[vote.view];
     if (const auto existing = ledger.find(vote.voter); existing != ledger.end()) {
         if (existing->second.proposal_digest == vote.proposal_digest) return std::monostate{};
@@ -550,6 +564,7 @@ HotStuffService::receive_timeout(const TimeoutVote& vote) {
     // One timeout per node per view: the first one counts. A later one with
     // another high_qc claim is a legitimate refresh, not equivocation, and
     // is simply not counted.
+    prune_view_ledgers();
     auto& ledger = timeouts_by_view_[vote.view];
     if (!ledger.emplace(vote.voter, vote).second) return std::monostate{};
     synchronize_view();
