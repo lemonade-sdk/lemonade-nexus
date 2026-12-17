@@ -231,6 +231,11 @@ public:
     [[nodiscard]] const std::vector<EquivocationRecord>& equivocation_evidence() const {
         return evidence_;
     }
+    /// The number of views in the vote ledger plus the number of views in the
+    /// timeout ledger. Both stay within the view window.
+    [[nodiscard]] std::size_t ledger_views() const {
+        return votes_by_view_.size() + timeouts_by_view_.size();
+    }
 
 private:
     struct BlockRecord {
@@ -247,6 +252,8 @@ private:
     [[nodiscard]] bool is_genesis_justify(const QuorumCertificate& justify) const;
     [[nodiscard]] bool extends_locked(const Proposal& proposal) const;
     [[nodiscard]] std::size_t pending_count() const;
+    /// Drops the vote and timeout ledgers of the views below the view window.
+    void prune_view_ledgers();
     [[nodiscard]] std::optional<ConsensusFailure> view_window_failure(View view) const;
     /// Enters the view that f + 1 distinct timeout voters above the current
     /// view prove at least one honest member reached. Liveness only.
