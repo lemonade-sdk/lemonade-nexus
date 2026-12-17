@@ -243,6 +243,7 @@ private:
     /// request pending and would refuse a new one (PendingBusy).
     uint64_t holders_pending_until_ms_ = 0;
     uint64_t backoff_ms_ = 0;
+    EpochId backoff_epoch_{};
     uint64_t now_ms_ = 0;
     uint64_t attempts_ = 0;
     uint64_t late_partials_ = 0;

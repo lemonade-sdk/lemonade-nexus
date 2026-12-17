@@ -620,7 +620,8 @@ TEST_F(StorageKeyPath, UnlockAndSessionBudgetsBind) {
     // past kStorageUnlocksPerRequesterPerEpoch and refuses only at the
     // larger attempt bound.
     uint32_t accepted = 1;
-    for (uint8_t seed = 3; seed < 120; ++seed) {
+    const uint64_t first_ms = mesh.now_ms;
+    for (uint8_t seed = 3; seed < 250; ++seed) {
         mesh.now_ms += constants::kStorageUnlockPendingMs;
         storage(holder).tick(mesh.now_ms);
         const uint64_t exceeded = storage(holder).drops(StorageDrop::BudgetExceeded);
@@ -629,7 +630,9 @@ TEST_F(StorageKeyPath, UnlockAndSessionBudgetsBind) {
         ++accepted;
     }
     EXPECT_GT(accepted, constants::kStorageUnlocksPerRequesterPerEpoch);
-    EXPECT_LE(accepted, constants::kStorageUnlockAttemptsPerRequesterPerEpoch);
+    // The bound is a rate: units that returned while the loop ran count too.
+    EXPECT_LE(accepted, constants::kStorageUnlockAttemptsPerRequesterPerEpoch +
+                            (mesh.now_ms - first_ms) / constants::kStorageUnlockAttemptRefillMs);
     EXPECT_GT(storage(holder).drops(StorageDrop::BudgetExceeded), 0u);
 
     // A request for a plan the holder does not hold is refused outright.
@@ -743,6 +746,63 @@ TEST_F(StorageKeyPath, FailedUnlockAttestationsSpendNoPartialBudget) {
     ask();
     EXPECT_EQ(storage(holder).drops(StorageDrop::BudgetExceeded), exceeded + 2);
     EXPECT_EQ(storage(holder).partials_sent(), sent + served);
+}
+
+// The unlock limits are rates. Restarts that spend the limit at every holder
+// must not lock the server out for the rest of a long epoch.
+TEST_F(StorageKeyPath, AServerThatRestartedOftenUnlocksAgainInsideTheSameEpoch) {
+    create_key(founders);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    Node* requester = founders[0];
+    // Exactly t holders are up, so every one of them has to answer.
+    mesh.offline.insert(founders[4]->id);
+    const auto unlocked = [&] {
+        return storage(requester).data_keys().state() == DataKeyState::Unlocked;
+    };
+    const EpochId epoch = storage(founders[1]).current_epoch();
+    uint32_t restarts = 0;
+    while (restarts <= constants::kStorageUnlocksPerRequesterPerEpoch) {
+        build_storage(*requester);
+        ++restarts;
+        if (!run_storage_until(unlocked, 100)) break;
+    }
+    ASSERT_FALSE(unlocked()) << "the restarts never spent the holders' budget";
+    ASSERT_GT(storage(founders[1]).drops(StorageDrop::BudgetExceeded), 0u);
+    // The holders return one unit each, long before a whole period ends.
+    for (int i = 0; i < 240 && !unlocked(); ++i) {  // twenty minutes
+        mesh.now_ms += 4'800;
+        storage_step();
+    }
+    EXPECT_TRUE(unlocked());
+    EXPECT_EQ(storage(founders[1]).current_epoch(), epoch);
+}
+
+// The requester must not keep the limits of the holders that answer spent, or
+// the holder that returns finds no t holders that answer the same request.
+TEST_F(StorageKeyPath, AServerOneHolderShortForHoursUnlocksWhenTheHolderReturns) {
+    create_key(founders);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    Node* requester = founders[0];
+    mesh.offline.insert(founders[3]->id);
+    mesh.offline.insert(founders[4]->id);
+    build_storage(*requester);
+    const auto unlocked = [&] {
+        return storage(requester).data_keys().state() == DataKeyState::Unlocked;
+    };
+    const EpochId epoch = storage(founders[1]).current_epoch();
+    // Two and a half hours: the holder returns in the middle of a limit period.
+    for (int i = 0; i < 5 * 360; ++i) {
+        mesh.now_ms += 4'800;
+        storage_step();
+    }
+    ASSERT_FALSE(unlocked());
+    mesh.offline.erase(founders[3]->id);
+    for (int i = 0; i < 240 && !unlocked(); ++i) {  // twenty minutes
+        mesh.now_ms += 4'800;
+        storage_step();
+    }
+    EXPECT_TRUE(unlocked());
+    EXPECT_EQ(storage(founders[1]).current_epoch(), epoch);
 }
 
 /// Keeps the requester's info lines about its unlock attempts.

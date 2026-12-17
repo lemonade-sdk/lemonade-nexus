@@ -392,6 +392,16 @@ TEST(AttestationService, StorageUnlockChallengesHaveTheirOwnLaneAndBudget) {
                      .create_challenge(node(0x11), key(0x11), 1, 9,
                                        AttestationPurpose::StorageUnlock, context)
                      .has_value());
+    // A spent challenge returns with time in the same epoch, one per interval.
+    const auto again = [&](uint64_t now_ms) {
+        return service
+            .create_challenge(node(0x11), key(0x11), 1, 9, AttestationPurpose::StorageUnlock,
+                              context, now_ms)
+            .has_value();
+    };
+    EXPECT_FALSE(again(constants::kStorageUnlockAttemptRefillMs - 1));
+    EXPECT_TRUE(again(constants::kStorageUnlockAttemptRefillMs));
+    EXPECT_FALSE(again(constants::kStorageUnlockAttemptRefillMs));
     EXPECT_EQ(service.attempts(node(0x11), 9), 1u);
     std::filesystem::remove_all(dir);
 }
