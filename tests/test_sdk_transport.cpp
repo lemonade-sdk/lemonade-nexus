@@ -252,8 +252,12 @@ public:
             res.set_content(nlohmann::json{{"page", nexus::crypto::to_base64(bytes)}}.dump(),
                             "application/json");
         });
-        server->Get("/api/servers", [](const httplib::Request&, httplib::Response& res) {
-            res.set_content("[]", "application/json");
+        server->Get("/api/servers", [this](const httplib::Request&, httplib::Response& res) {
+            nlohmann::json list = nlohmann::json::array();
+            if (peer_port > 0) {
+                list.push_back({{"fqdn", "localhost"}, {"http_port", peer_port}});
+            }
+            res.set_content(list.dump(), "application/json");
         });
         server->Get("/api/tier1/proof", [this](const httplib::Request& req, httplib::Response& res) {
             if (!chain) {
@@ -320,6 +324,7 @@ public:
     const tier1_chain_test::Chain*       chain{nullptr};
     const nexus::crypto::Ed25519Keypair* member{nullptr};
     int                                  proof_port{0};
+    int                                  peer_port{0};
 
 private:
     /// True when `answer` was written as a response the client never
@@ -370,7 +375,9 @@ protected:
     fs::path    key;
     StandInPort advertised;
     StandInPort fallback;
+    StandInPort second;
     nexus::crypto::Ed25519Keypair member;
+    nexus::crypto::Ed25519Keypair second_member;
     tier1_chain_test::Chain       chain;
 
     void SetUp() override {
@@ -384,9 +391,10 @@ protected:
         key  = dir / "key.pem";
         ASSERT_TRUE(make_localhost_cert(cert, key));
         lnsdk::set_ca_bundle_path(cert.string());
-        member = tier1_chain_test::new_identity();
-        std::vector<nexus::crypto::Ed25519Keypair> epoch1 = {member};
-        for (int i = 0; i < 4; ++i) epoch1.push_back(tier1_chain_test::new_identity());
+        member        = tier1_chain_test::new_identity();
+        second_member = tier1_chain_test::new_identity();
+        std::vector<nexus::crypto::Ed25519Keypair> epoch1 = {member, second_member};
+        for (int i = 0; i < 3; ++i) epoch1.push_back(tier1_chain_test::new_identity());
         chain = tier1_chain_test::Chain::make({epoch1});
         ASSERT_TRUE(fallback.start(cert, key));
     }
@@ -395,6 +403,7 @@ protected:
         lnsdk::set_ca_bundle_path("");
         advertised.stop();
         fallback.stop();
+        second.stop();
         std::error_code ec;
         fs::remove_all(dir, ec);
     }
@@ -571,6 +580,68 @@ TEST_F(SdkPortFallbackTest, AGetWhoseAnswerIsLostIsStillSentToTheFallbackPort) {
     ASSERT_TRUE(r.ok) << r.error;
     EXPECT_EQ(advertised.request_count(), 1);
     EXPECT_EQ(fallback.request_count(), 1);
+}
+
+// The advertised port refuses the connection, so the POST reaches the fallback
+// port. The fallback port receives the POST and drops the response before the
+// body: send_public() must return the fallback error rather than the original
+// connect error, so neither Tier 1 failover nor pool failover replays the POST
+// to another server.
+TEST_F(SdkPortFallbackTest, APostLostOnTheFallbackPortIsNotReplayedToAnotherServer) {
+    ASSERT_TRUE(advertised.start(cert, key));
+    ASSERT_TRUE(second.start(cert, key));
+    advertised.peer_port = second.port;
+    fallback.peer_port   = second.port;
+    second.chain         = &chain;
+    second.member        = &second_member;
+    second.proof_port    = second.port;
+
+    auto client = tier1_client_for(advertised.port);
+    // Prime membership and make `advertised` the preferred Tier 1 server.
+    auto first = client.issue_passkey_challenge("user");
+    ASSERT_TRUE(first.ok) << first.error;
+    ASSERT_EQ(client.tier1_membership().servers.size(), 2u);
+    EXPECT_EQ(advertised.post_count(), 1);
+    EXPECT_EQ(second.post_count(), 0);
+
+    // Advertised port refuses; fallback port accepts the POST and loses the answer.
+    advertised.stop();
+    fallback.post_answer = StandInPort::Answer::Cut;
+
+    auto r = client.issue_passkey_challenge("user");
+    EXPECT_FALSE(r.ok);
+    EXPECT_EQ(r.http_status, 0);
+    EXPECT_EQ(fallback.post_count(), 1);
+    EXPECT_EQ(second.post_count(), 0);
+}
+
+// Contrast: when both the advertised port and the fallback port refuse the
+// connection, no request byte went out, so failing over to a second verified
+// Tier 1 server is safe and succeeds.
+TEST_F(SdkPortFallbackTest, APostRefusedOnBothAdvertisedAndFallbackFailsOverToNextServer) {
+    ASSERT_TRUE(advertised.start(cert, key));
+    ASSERT_TRUE(second.start(cert, key));
+    advertised.peer_port = second.port;
+    fallback.peer_port   = second.port;
+    second.chain         = &chain;
+    second.member        = &second_member;
+    second.proof_port    = second.port;
+
+    auto client = tier1_client_for(advertised.port);
+    auto first = client.issue_passkey_challenge("user");
+    ASSERT_TRUE(first.ok) << first.error;
+    ASSERT_EQ(client.tier1_membership().servers.size(), 2u);
+    EXPECT_EQ(advertised.post_count(), 1);
+    EXPECT_EQ(second.post_count(), 0);
+
+    advertised.stop();
+    fallback.stop();
+
+    auto r = client.issue_passkey_challenge("user");
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(r.value, "c-1");
+    EXPECT_EQ(fallback.post_count(), 0);
+    EXPECT_EQ(second.post_count(), 1);
 }
 
 // ---------------------------------------------------------------------------
