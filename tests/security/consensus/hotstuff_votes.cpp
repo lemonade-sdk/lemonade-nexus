@@ -315,6 +315,59 @@ TEST(HotStuffViewSync, MemberRestartedBehindJoinsTheViewItsPeersTimeOutIn) {
     EXPECT_TRUE(store.calls.empty()) << "no safety write for a view change";
 }
 
+// The members restarted with views further apart than the view window, so
+// each timeout between them is StaleView or ViewTooFar and the in-window rule
+// above never sees them. A verified timeout beyond the window still counts as
+// a witness; the vote itself stays refused and counts toward nothing.
+TEST(HotStuffViewSync, MembersFurtherApartThanTheWindowStillMeet) {
+    Harness harness{4};
+    RecordingStore store;
+    HotStuffState stored;
+    stored.epoch = kEpoch;
+    stored.consensus_ruleset = constants::kConsensusRulesetVersion;
+    stored.last_voted_view = 3;
+    stored.high_qc = harness.genesis_qc();
+    stored.locked_qc = harness.genesis_qc();
+    store.seed_state = stored;
+
+    HotStuffService member(harness.config_for(1), clone_key(harness.keys[1]), store);
+    member.sync_to_certified(0);
+    ASSERT_TRUE(member.synced());
+    ASSERT_EQ(member.current_view(), 4u);
+
+    const Digest qc = nexus::security::qc_digest(harness.genesis_qc());
+    const auto far_a = member.current_view() + constants::kMaxFutureViewDistance + 10;
+    const auto far_b = far_a + 12;
+
+    // A forged far timeout is refused and recorded nowhere.
+    auto forged = harness.make_timeout(0, far_b + 50, qc);
+    forged.signature[0] ^= 0xFF;
+    EXPECT_EQ(std::get<ConsensusFailure>(member.receive_timeout(forged)),
+              ConsensusFailure::ViewTooFar);
+
+    // One member far ahead is not an honest witness on its own.
+    EXPECT_EQ(std::get<ConsensusFailure>(member.receive_timeout(harness.make_timeout(0, far_a, qc))),
+              ConsensusFailure::ViewTooFar);
+    EXPECT_EQ(member.current_view(), 4u);
+
+    // A second member far ahead makes f + 1: join the lower of the two.
+    EXPECT_EQ(std::get<ConsensusFailure>(member.receive_timeout(harness.make_timeout(2, far_b, qc))),
+              ConsensusFailure::ViewTooFar);
+    EXPECT_EQ(member.current_view(), far_a) << "the forged higher view must not count";
+    EXPECT_EQ(member.state().last_voted_view, 3u) << "entering a view is not a vote";
+    EXPECT_TRUE(store.calls.empty()) << "no safety write for a view change";
+
+    // Now inside the window, member 2's re-sent timeout counts normally, and
+    // with member 0 and this member's own timeout at far_a a certificate forms.
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(
+        member.receive_timeout(harness.make_timeout(0, far_a, qc))));
+    const auto formed = member.receive_timeout(member.make_timeout_vote());
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(formed)) << "two of a quorum of three";
+    const auto third = member.receive_timeout(harness.make_timeout(3, far_a, qc));
+    ASSERT_TRUE(std::holds_alternative<TimeoutCertificate>(third));
+    EXPECT_EQ(member.current_view(), far_a + 1);
+}
+
 }  // namespace
 
 TEST_F(HotStuffVotes, VotesOutsideTheViewWindowAreRefusedBeforeSignatureWork) {

@@ -289,6 +289,10 @@ private:
     std::map<View, std::map<NodeId, Vote>> votes_by_view_;
     std::set<std::tuple<View, Height, Digest>> formed_qcs_;
     std::map<View, std::map<NodeId, TimeoutVote>> timeouts_by_view_;
+    /// Highest view per member from a verified timeout beyond the view window
+    /// (ViewTooFar). At most one entry per member. Only synchronize_view reads
+    /// it; it never counts toward a certificate.
+    std::map<NodeId, View> far_timeout_views_;
     std::set<View> formed_tcs_;
 
     // At most one proposal waits for its parent; see take_linkable_orphan().
