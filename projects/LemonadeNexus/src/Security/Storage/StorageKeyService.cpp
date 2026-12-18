@@ -1978,7 +1978,9 @@ void StorageKeyService::on_verdict(const AttestationVerdict& verdict) {
     message.holder_id = own->holder_id;
     message.sealed_partial = std::move(*sealed);
     ++partials_sent_;
-    unlock_budgets_[{pending.request.epoch, pending.request.requester}].served.spend();
+    auto& served = unlock_budgets_[{pending.request.epoch, pending.request.requester}].served;
+    (void)served.spent(now_ms_, constants::kStorageUnlockServedRefillMs);
+    served.spend();
     (void)router_.send(pending.request.requester,
                        router_.compose(SecurityMessageKind::StorageUnlockPartial, message,
                                        pending.request.epoch));
