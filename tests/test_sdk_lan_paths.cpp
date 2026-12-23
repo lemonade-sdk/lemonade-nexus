@@ -290,6 +290,40 @@ TEST(SdkLanPaths, ProbeTargetsPutTheLanFirst) {
               (std::vector<std::string>{"192.168.1.30:5000", "10.0.0.4:5000"}));
 }
 
+TEST(SdkLanPaths, APeerThatLeavesTheLanIsProbedAgain) {
+    using lnsdk::MeshPeer;
+    using lnsdk::peer_path_change;
+    MeshPeer old;
+    old.endpoint = "203.0.113.7:4000";
+    old.local_endpoints = {"192.168.1.20:4000"};
+    old.is_online = true;
+    old.server_online = true;
+
+    MeshPeer now = old;
+    EXPECT_EQ(peer_path_change(old, now), nullptr);
+
+    // Wi-Fi to mobile data: the server keeps the endpoint, the LAN list is empty.
+    now.local_endpoints.clear();
+    EXPECT_STREQ(peer_path_change(old, now), "left the LAN");
+
+    // It stays away: the next refresh compares two empty lists.
+    EXPECT_EQ(peer_path_change(now, now), nullptr);
+
+    // Back on the Wi-Fi, or on another one.
+    EXPECT_STREQ(peer_path_change(now, old), "lists new LAN endpoints");
+
+    MeshPeer moved = old;
+    moved.endpoint = "203.0.113.9:4000";
+    EXPECT_STREQ(peer_path_change(old, moved), "lists a new endpoint");
+
+    MeshPeer away = old;
+    away.is_online = false;
+    away.server_online = false;
+    MeshPeer back = away;
+    back.server_online = true;
+    EXPECT_STREQ(peer_path_change(away, back), "is back online at the server");
+}
+
 TEST(SdkLanPaths, PeerPathNamesTheRoute) {
     lnsdk::MeshPeer peer;
     peer.local_endpoints = {"192.168.1.30:5000"};
