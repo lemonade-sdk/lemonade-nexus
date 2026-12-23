@@ -54,6 +54,7 @@
 #include <LemonadeNexus/Security/Authority/RoundRelay.hpp>
 #include <LemonadeNexus/Security/Consensus/BlockPayload.hpp>
 #include <LemonadeNexus/Security/Eligibility/EligibilityService.hpp>
+#include <LemonadeNexus/Security/Policy/RefillingBudget.hpp>
 #include <LemonadeNexus/Security/Storage/DataKeyService.hpp>
 #include <LemonadeNexus/Security/Storage/StorageRecords.hpp>
 #include <LemonadeNexus/Security/Storage/StorageShareStore.hpp>
@@ -389,9 +390,8 @@ private:
     /// bounded by kStorageUnlocksPerRequesterPerEpoch. A failed or expired
     /// challenge counts as an attempt only.
     struct UnlockBudget {
-        uint64_t since_ms = 0;
-        uint32_t challenged = 0;
-        uint32_t served = 0;
+        RefillingBudget challenged;
+        RefillingBudget served;
     };
     std::map<std::pair<EpochId, NodeId>, UnlockBudget> unlock_budgets_;
     std::map<Digest, uint64_t> seen_requests_;

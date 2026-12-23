@@ -13,6 +13,7 @@
 #include <LemonadeNexus/Security/Attestation/AttestationVerifier.hpp>
 #include <LemonadeNexus/Security/Attestation/LinuxAttestationProfile.hpp>
 #include <LemonadeNexus/Security/Attestation/SvsmAkEnrollment.hpp>
+#include <LemonadeNexus/Security/Policy/RefillingBudget.hpp>
 
 #include <chrono>
 #include <cstdint>
@@ -65,12 +66,14 @@ public:
     /// StorageUnlock challenges live in their own lane: one never replaces a
     /// pending eligibility or final-readiness challenge for the same node, and
     /// the reverse. Their budget is kStorageUnlockAttemptsPerRequesterPerEpoch
-    /// challenges per node and epoch; the holder bounds served partials
-    /// separately.
+    /// challenges per node and epoch, and a spent one returns after
+    /// kStorageUnlockAttemptRefillMs; the holder bounds served partials
+    /// separately. `now_ms` is the caller's steady clock in milliseconds and
+    /// is read for StorageUnlock only.
     [[nodiscard]] std::optional<AttestationChallenge> create_challenge(
         const NodeId& node, const crypto::Ed25519PublicKey& node_key,
         IncarnationId incarnation, EpochId epoch, AttestationPurpose purpose,
-        const Digest& context = {});
+        const Digest& context = {}, uint64_t now_ms = 0);
 
     /// Examines evidence against the pending challenge for its node. The
     /// challenge is consumed: a second answer to the same challenge fails.
@@ -156,7 +159,7 @@ private:
         }
     }
     std::map<std::pair<NodeId, ChallengeLane>, AttestationChallenge> pending_;
-    std::map<std::pair<EpochId, NodeId>, uint32_t> storage_attempts_;
+    std::map<std::pair<EpochId, NodeId>, RefillingBudget> storage_attempts_;
     /// Keyed by the upgrade-health context: one chain position per bucket.
     std::map<std::pair<NodeId, Digest>, uint32_t> upgrade_attempts_;
     std::map<NodeId, DeferredChallenge> deferred_;

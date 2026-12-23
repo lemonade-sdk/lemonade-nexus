@@ -437,8 +437,9 @@ How it works:
   that request, and answers only a passing verdict, with a partial sealed to
   the server (`StorageUnlockPartial`). A holder outside Tier 1 may challenge
   for this purpose only. Per holder: one pending request per requester, 8
-  served partials and 64 issued challenges per requester per epoch, 64
-  pending requests in all; replayed requests are refused. A failed
+  served partials and 64 issued challenges per requester per target epoch, 64
+  pending requests in all. A spent partial returns after 7.5 minutes and a
+  spent challenge after about 56 s; replayed requests are refused. A failed
   attestation spends a challenge, not a partial, so a holder logs which
   attestation failure refused a requester and the requester can retry. A
   served partial is charged when the holder sends it, so the server waits for
@@ -446,7 +447,8 @@ How it works:
   keeps a timed-out request usable for late partials for one more window, and
   sends no new request while a holder may still hold the previous one
   pending. With fewer than `t` partials the server retries with backoff (5 s
-  to 60 s) and stays locked.
+  to 7.5 minutes) and stays locked. It retries immediately when the epoch
+  changes.
 - **Data key.** On first use the server creates a 32-byte data key, wraps it
   to the storage public key, and proves the unwrap through the holders. After
   a rotation it rewraps the key from memory. A key wrapped to the previous

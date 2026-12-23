@@ -36,7 +36,10 @@ constexpr uint64_t kAttemptTimeoutMs = constants::kStorageUnlockPendingMs + 15'0
 // answer that left a holder inside its window still arrives and still counts.
 constexpr uint64_t kLatePartialWindowMs = constants::kStorageUnlockPendingMs;
 constexpr uint64_t kFirstBackoffMs = 5'000;
-constexpr uint64_t kMaxBackoffMs = 60'000;
+// The backoff grows to the interval at which a holder returns a served partial.
+// A faster requester keeps the limit spent at every holder. The holders then
+// answer different requests, and no request collects t partials.
+constexpr uint64_t kMaxBackoffMs = constants::kStorageUnlockServedRefillMs;
 constexpr uint64_t kClaimResendMs = 5'000;
 
 StorageWrapRef wrap_ref(const crypto::StorageWrappedDataKey& wrapped) {
@@ -483,6 +486,14 @@ void DataKeyService::tick(uint64_t now_ms) {
         return;
     }
 
+    if (const EpochId epoch = service_.current_epoch(); epoch != backoff_epoch_) {
+        // The holders count from zero in a new epoch.
+        backoff_epoch_ = epoch;
+        if (backoff_ms_ != 0) {
+            backoff_ms_ = 0;
+            next_attempt_ms_ = now_ms;
+        }
+    }
     std::erase_if(late_attempts_,
                   [now_ms](const Attempt& attempt) { return now_ms >= attempt.keep_until_ms; });
     std::erase_if(answered_requests_,
