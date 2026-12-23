@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <map>
 #include <thread>
 
@@ -808,6 +809,20 @@ TEST_F(SdkHolePunchTest, NoUpgradeProbesWithoutPreferDirect) {
 
 namespace {
 
+/// Closes the sockets on the io thread and returns when none of their handlers
+/// can still run. The test thread may then destroy the sockets and buffers.
+void close_and_drain(asio::ip::udp::socket& a, asio::ip::udp::socket* b = nullptr) {
+    std::promise<void> drained;
+    asio::post(a.get_executor(), [&] {
+        asio::error_code ec;
+        a.close(ec);
+        if (b) b->close(ec);
+        // The cancelled receives are queued ahead of this.
+        asio::post(a.get_executor(), [&] { drained.set_value(); });
+    });
+    drained.get_future().wait();
+}
+
 /// A UDP socket that only counts the datagrams it receives: a listed
 /// endpoint where nobody answers.
 class UdpSink {
@@ -816,10 +831,7 @@ public:
         : socket_(io, asio::ip::udp::endpoint(asio::ip::address_v4::loopback(), 0)) {
         receive();
     }
-    ~UdpSink() {
-        asio::error_code ec;
-        socket_.close(ec);
-    }
+    ~UdpSink() { close_and_drain(socket_); }
     std::string endpoint() const {
         return "127.0.0.1:" + std::to_string(socket_.local_endpoint().port());
     }
@@ -1173,14 +1185,13 @@ public:
           to_bob_(io, asio::ip::udp::endpoint(asio::ip::address_v4::loopback(), 0)),
           alice_(asio::ip::address_v4::loopback(), alice_port),
           bob_(asio::ip::address_v4::loopback(), bob_port) {
-        forward(to_alice_, to_bob_, alice_, alice_buf_, alice_from_);
-        forward(to_bob_, to_alice_, bob_, bob_buf_, bob_from_);
+        // On the io thread: a handler of one side sends from the other's socket.
+        asio::post(io, [this] {
+            forward(to_alice_, to_bob_, alice_, alice_buf_, alice_from_);
+            forward(to_bob_, to_alice_, bob_, bob_buf_, bob_from_);
+        });
     }
-    ~LanLink() {
-        asio::error_code ec;
-        to_alice_.close(ec);
-        to_bob_.close(ec);
-    }
+    ~LanLink() { close_and_drain(to_alice_, &to_bob_); }
     /// Alice's LAN endpoint, as Bob's peer list names it.
     std::string alice_side() const { return endpoint_of(to_alice_); }
     /// Bob's LAN endpoint, as Alice's peer list names it.
@@ -1451,14 +1462,12 @@ public:
           bob_face_(io, local0()),
           alice_(asio::ip::address_v4::loopback(), alice_port),
           bob_(asio::ip::address_v4::loopback(), bob_port) {
-        pump(bob_face_, alice_face_, bob_, bbuf_, bfrom_);   // Alice -> Bob
-        pump(alice_face_, bob_face_, alice_, abuf_, afrom_); // Bob  -> Alice (via bob_face_)
+        asio::post(io, [this] {
+            pump(bob_face_, alice_face_, bob_, bbuf_, bfrom_);   // Alice -> Bob
+            pump(alice_face_, bob_face_, alice_, abuf_, afrom_); // Bob  -> Alice (via bob_face_)
+        });
     }
-    ~MultihomedLan() {
-        asio::error_code ec;
-        alice_face_.close(ec);
-        bob_face_.close(ec);
-    }
+    ~MultihomedLan() { close_and_drain(alice_face_, &bob_face_); }
     std::string alice_face() const { return ep(alice_face_); }  // Bob's list of Alice
     std::string bob_face() const { return ep(bob_face_); }      // Alice's list of Bob
 
