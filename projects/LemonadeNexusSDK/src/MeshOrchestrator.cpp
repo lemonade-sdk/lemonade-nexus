@@ -78,6 +78,18 @@ bool lan_path_lost(const std::string& previous_path, const std::string& path) {
     return previous_path == "lan" && path.empty();
 }
 
+const char* peer_path_change(const MeshPeer& old, const MeshPeer& now) {
+    if (!now.endpoint.empty() && now.endpoint != old.endpoint) return "lists a new endpoint";
+    if (!now.local_endpoints.empty() && now.local_endpoints != old.local_endpoints) {
+        return "lists new LAN endpoints";
+    }
+    if (now.local_endpoints.empty() && !old.local_endpoints.empty()) return "left the LAN";
+    if (!old.is_online && now.server_online && !old.server_online) {
+        return "is back online at the server";
+    }
+    return nullptr;
+}
+
 bool loop_was_suspended(std::chrono::milliseconds wall_elapsed, std::chrono::milliseconds busy,
                         std::chrono::milliseconds planned_wait) {
     return wall_elapsed - busy - std::max(planned_wait, std::chrono::milliseconds{0}) > kResumeGap;
@@ -566,19 +578,14 @@ std::vector<std::string> MeshOrchestrator::do_peer_refresh() {
             for (const auto& old : known_peers_) {
                 if (old.node_id != peer.node_id || old.mesh_pubkey != peer.mesh_pubkey) continue;
                 // The peer moved (a new reflexive address, another network,
-                // a rejoin), or it is offline here while the server's online
-                // bit for it came back: the old path may be gone, and the
-                // peer's side is probing toward this device now.
-                const bool moved = !peer.endpoint.empty() && peer.endpoint != old.endpoint;
-                const bool lan_moved = !peer.local_endpoints.empty() &&
-                                       peer.local_endpoints != old.local_endpoints;
-                const bool back = !old.is_online && peer.server_online && !old.server_online;
-                if (moved || lan_moved || back) {
+                // a rejoin), it left this network, or it is offline here
+                // while the server's online bit for it came back: the old
+                // path may be gone, and the peer's side is probing toward
+                // this device now.
+                if (const char* change = peer_path_change(old, peer)) {
                     renewed.push_back(peer.mesh_pubkey);
                     spdlog::info("[MeshOrchestrator] peer {} {}; probing it now", peer.node_id,
-                                 moved       ? "lists a new endpoint"
-                                 : lan_moved ? "lists new LAN endpoints"
-                                             : "is back online at the server");
+                                 change);
                 }
                 peer.last_handshake = std::max(peer.last_handshake, old.last_handshake);
                 peer.last_rx        = std::max(peer.last_rx, old.last_rx);

@@ -49,6 +49,14 @@ class BoringtunMesh;
 [[nodiscard]] std::string peer_path(const MeshPeer& peer, const std::string& dataplane_endpoint,
                                     const std::string& relay_endpoint, bool fresh);
 
+/// Why a known peer must be probed again after a peer refresh: its server
+/// entry shows that the path to it may be gone. Null when nothing changed.
+/// A peer that no longer lists LAN endpoints left this network (Wi-Fi to
+/// mobile data). A handshake through the LAN stays fresh for minutes, so
+/// without this the peer waits at the relay alone until it ages out.
+/// `old` is the entry from the previous refresh. Pure.
+[[nodiscard]] const char* peer_path_change(const MeshPeer& old, const MeshPeer& now);
+
 /// Whether a peer lost its LAN path between two monitor passes: the earlier
 /// pass found "lan" and the later one found no working path (""). Pure.
 [[nodiscard]] bool lan_path_lost(const std::string& previous_path, const std::string& path);
