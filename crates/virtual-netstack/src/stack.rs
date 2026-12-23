@@ -16,7 +16,7 @@ use mio::event::Source;
 use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token, Waker};
 
-use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
+use smoltcp::iface::{Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::phy::ChecksumCapabilities;
@@ -492,6 +492,27 @@ impl Stack {
         progressed
     }
 
+    /// Process the queued inbound packets one at a time, replacing a listening
+    /// socket as soon as a packet has used it. A forward has one listening
+    /// socket, so without this only the first of several SYNs in one batch is
+    /// accepted and the others are answered with a reset.
+    fn poll_inbound(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        loop {
+            match self
+                .iface
+                .poll_ingress_single(now, &mut self.device, &mut self.sockets)
+            {
+                PollIngressSingleResult::None => return changed,
+                PollIngressSingleResult::PacketProcessed => {}
+                PollIngressSingleResult::SocketStateChanged => {
+                    changed = true;
+                    self.manage_listeners();
+                }
+            }
+        }
+    }
+
     /// Promote any listener whose socket accepted a connection, then bring up
     /// the real bridge for it.
     fn manage_listeners(&mut self) {
@@ -785,7 +806,8 @@ impl Stack {
             // Drive smoltcp and the bridges until no further immediate progress.
             for _ in 0..MAX_INNER_ITERS {
                 let now = self.now();
-                let polled_changed = matches!(
+                let mut polled_changed = self.poll_inbound(now);
+                polled_changed |= matches!(
                     self.iface.poll(now, &mut self.device, &mut self.sockets),
                     PollResult::SocketStateChanged
                 );
