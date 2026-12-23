@@ -772,3 +772,104 @@ fn echo_requests_are_answered_and_set_mtu_bounds_both_directions() {
         drop(Box::from_raw(wiring_b));
     }
 }
+
+/// Wiring that can hold packets back and hand them over all at once.
+struct GatedWiring {
+    peer: Mutex<Option<*mut NsHandle>>,
+    held: Mutex<Option<Vec<Vec<u8>>>>,
+}
+
+unsafe extern "C" fn forward_gated(ctx: *mut c_void, pkt: *const u8, len: usize) {
+    let wiring = &*(ctx as *const GatedWiring);
+    if let Some(held) = wiring.held.lock().unwrap().as_mut() {
+        held.push(std::slice::from_raw_parts(pkt, len).to_vec());
+        return;
+    }
+    if let Some(peer) = *wiring.peer.lock().unwrap() {
+        ns_feed_inbound(peer, pkt, len);
+    }
+}
+
+/// A browser opens several connections at the same moment, so their SYNs
+/// reach the forward in one batch. Every one of them must be accepted.
+#[test]
+fn connections_that_arrive_in_one_batch_are_all_accepted() {
+    const CLIENTS: usize = 16;
+
+    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in echo.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = [0u8; 64];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 || stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let wiring_a = Box::into_raw(Box::new(GatedWiring {
+        peer: Mutex::new(None),
+        held: Mutex::new(None),
+    }));
+    let wiring_b = Box::into_raw(Box::new(Wiring { peer: Mutex::new(None) }));
+    let stack_a = unsafe { ns_create(1420, 65536, forward_gated, wiring_a as *mut c_void) };
+    let stack_b = unsafe { ns_create(1420, 65536, forward_to_peer, wiring_b as *mut c_void) };
+    assert!(!stack_a.is_null() && !stack_b.is_null());
+    let (a_ip, b_ip) = (cs("10.0.0.1/8"), cs("10.0.0.2/8"));
+    let (src, dst) = (cs("10.0.0.1"), cs("10.0.0.2"));
+    let target = cs(&format!("tcp:{echo_addr}"));
+    let port = unsafe {
+        *(*wiring_a).peer.lock().unwrap() = Some(stack_b);
+        *(*wiring_b).peer.lock().unwrap() = Some(stack_a);
+        assert_eq!(ns_add_local_ip(stack_a, a_ip.as_ptr()), 0);
+        assert_eq!(ns_add_local_ip(stack_b, b_ip.as_ptr()), 0);
+        assert_eq!(ns_add_tcp_forward(stack_b, dst.as_ptr(), 80, target.as_ptr()), 0);
+        ns_add_tcp_egress(stack_a, dst.as_ptr(), 80, src.as_ptr())
+    };
+    assert_ne!(port, 0);
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Hold every SYN until all clients have sent theirs, then release them.
+    let gate = unsafe { &*wiring_a };
+    *gate.held.lock().unwrap() = Some(Vec::new());
+    let clients: Vec<TcpStream> = (0..CLIENTS)
+        .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while gate.held.lock().unwrap().as_ref().unwrap().len() < CLIENTS {
+        assert!(std::time::Instant::now() < deadline, "not every client sent a SYN");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let mut held = gate.held.lock().unwrap();
+        for pkt in held.take().unwrap() {
+            unsafe { ns_feed_inbound(stack_b, pkt.as_ptr(), pkt.len()) };
+        }
+    }
+
+    let answered = clients
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, mut client)| {
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let msg = [i as u8; 8];
+            client.write_all(&msg).ok()?;
+            let mut got = [0u8; 8];
+            client.read_exact(&mut got).ok()?;
+            (got == msg).then_some(())
+        })
+        .count();
+
+    unsafe {
+        ns_destroy(stack_a);
+        ns_destroy(stack_b);
+        drop(Box::from_raw(wiring_a));
+        drop(Box::from_raw(wiring_b));
+    }
+    assert_eq!(answered, CLIENTS, "connections of one batch were refused");
+}
