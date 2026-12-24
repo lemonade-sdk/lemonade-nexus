@@ -206,6 +206,7 @@ bool BoringtunMesh::start(const BoringtunConfig& config) {
             live.listen_port == config.listen_port) {
             return true;
         }
+        if (switch_server(config)) return true;
         // A re-join issues a fresh mesh IP/keys. Keeping the old plane would
         // leave us handshaking with credentials the server has replaced. A
         // new fixed listen port needs a new socket.
@@ -261,25 +262,57 @@ bool BoringtunMesh::start(const BoringtunConfig& config) {
         impl_->tunnel_addr = tunnel_addr;
     }
 
-    // Add the server as the initial peer (its allowed-ips cover the mesh plane,
-    // so private-API egress to the server tunnel IP cryptokey-routes here).
-    impl_->server_pubkey = config.server_public_key;
-    if (!impl_->server_pubkey.empty()) {
-        std::string allowed;
-        for (const auto& a : config.allowed_ips) {
-            if (!allowed.empty()) allowed += ",";
-            allowed += a;
-        }
-        if (allowed.empty()) allowed = "0.0.0.0/0";
-        (void)impl_->dp.add_peer(
-            impl_->server_pubkey, allowed, config.server_endpoint,
-            static_cast<uint16_t>(config.keepalive ? config.keepalive : 25));
-    }
+    add_server_peer(config);
 
     impl_->started_cfg = config;
     impl_->active = true;
     spdlog::info("[BoringtunMesh] dataplane up: mesh_ip={}, server_peer={}…",
                  tunnel_addr,
+                 impl_->server_pubkey.substr(0, std::min<size_t>(8, impl_->server_pubkey.size())));
+    (void)probe_tunnel_mtu();
+    return true;
+}
+
+// The server is a peer whose allowed-ips cover the mesh plane, so private-API
+// egress to the server tunnel IP cryptokey-routes to it.
+void BoringtunMesh::add_server_peer(const BoringtunConfig& config) {
+    impl_->server_pubkey = config.server_public_key;
+    if (impl_->server_pubkey.empty()) return;
+    std::string allowed;
+    for (const auto& a : config.allowed_ips) {
+        if (!allowed.empty()) allowed += ",";
+        allowed += a;
+    }
+    if (allowed.empty()) allowed = "0.0.0.0/0";
+    (void)impl_->dp.add_peer(impl_->server_pubkey, allowed, config.server_endpoint,
+                             static_cast<uint16_t>(config.keepalive ? config.keepalive : 25));
+}
+
+bool BoringtunMesh::switch_server(const BoringtunConfig& config) {
+    const auto& live = impl_->started_cfg;
+    if (config.server_public_key.empty() || live.private_key != config.private_key ||
+        live.public_key != config.public_key || live.tunnel_ip != config.tunnel_ip ||
+        live.allowed_ips != config.allowed_ips || live.listen_port != config.listen_port) {
+        return false;
+    }
+    const std::string old_server_ip = live.server_tunnel_ip;
+    // As in stop(): calls from other threads find the plane inactive while
+    // the server peer changes.
+    impl_->active = false;
+    if (!impl_->server_pubkey.empty()) (void)impl_->dp.remove_peer(impl_->server_pubkey);
+    add_server_peer(config);
+    impl_->started_cfg = config;
+    if (old_server_ip != config.server_tunnel_ip) {
+        // Only the listeners toward the server that is gone.
+        std::lock_guard lock(impl_->ns_mtx);
+        std::erase_if(impl_->egress_cache, [&](const auto& entry) {
+            if (entry.first.first != old_server_ip) return false;
+            ns_remove_tcp_egress(impl_->ns, entry.first.first.c_str(), entry.first.second);
+            return true;
+        });
+    }
+    impl_->active = true;
+    spdlog::info("[BoringtunMesh] server changed: server_peer={}…, open connections kept",
                  impl_->server_pubkey.substr(0, std::min<size_t>(8, impl_->server_pubkey.size())));
     (void)probe_tunnel_mtu();
     return true;

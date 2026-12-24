@@ -40,7 +40,9 @@ public:
 
     /// Bring up the dataplane + netstack from the join-assigned config (our
     /// keys, mesh IP, and the server as the initial peer). Idempotent; returns
-    /// false on failure.
+    /// false on failure. On a running plane, a config that differs only in the
+    /// server replaces the server peer; the socket, the netstack, and its open
+    /// connections stay.
     bool start(const BoringtunConfig& config);
     void stop();
     [[nodiscard]] bool is_active() const;
@@ -266,6 +268,12 @@ public:
         std::span<const uint8_t> ed25519_secret_key);
 
 private:
+    /// Add the config's server as a dataplane peer.
+    void add_server_peer(const BoringtunConfig& config);
+    /// Replace the session server of the running plane. False when `config`
+    /// changes more than the server.
+    bool switch_server(const BoringtunConfig& config);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
