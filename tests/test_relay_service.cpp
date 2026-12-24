@@ -37,10 +37,17 @@ struct MeshKeys {
     MeshKeys() { crypto_box_keypair(pk.data(), sk.data()); }
 };
 
+/// The rendezvous window of this run, read once. A test that goes over a
+/// window boundary must not change to another rendezvous.
+uint64_t test_window() {
+    static const uint64_t window = relay::relay_rendezvous_window(now_s());
+    return window;
+}
+
 /// What `self` sends to rendezvous with `peer` at `relay_id`.
 relay::RelayRendezvous rendezvous(const MeshKeys& self, const MeshKeys& peer,
                                   std::string_view relay_id = "relay-1",
-                                  uint64_t window = relay::relay_rendezvous_window(now_s())) {
+                                  uint64_t window = test_window()) {
     std::array<uint8_t, 32> shared{};
     EXPECT_EQ(crypto_scalarmult(shared.data(), self.sk.data(), peer.pk.data()), 0);
     auto out = relay::derive_relay_rendezvous(std::span<const uint8_t, 32>(shared), self.pk,
