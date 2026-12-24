@@ -469,7 +469,11 @@ protected:
 
         stun_service = std::make_unique<network::StunService>(io, 0, *c, "test-stun");
         stun_service->start();
-        r = std::make_unique<relay::RelayService>(io, 0, *c);
+        // STUN uses an IPv4 socket and the relay uses a dual-stack one. macOS can
+        // give both the same free port, and then STUN gets the relay's IPv4 packets.
+        do {
+            r = std::make_unique<relay::RelayService>(io, 0, *c);
+        } while (r->local_port() == stun_service->local_port());
         r->set_relay_id("relay-1");
         r->set_ticket_authority(
             [this]() -> std::optional<relay::RelayTicketAuthority> { return authority; });
