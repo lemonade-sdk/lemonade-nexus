@@ -1207,13 +1207,20 @@ TEST_F(MultiEpochMesh, AMemberLeftOutAtActivationContinuesAsTierTwoAndIsReadmitt
     std::vector<Node*> pool = founders;
     pool.push_back(reserves[0]);
     pool.push_back(reserves[1]);
-    std::vector<Node*> members = rotate(founders, pool, 1);
-    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    // The draw is random, and about once in 21 both of them are reserves. Then
+    // the founders still hold every seat, so the next boundary draws again.
+    std::vector<Node*> members = founders;
     Node* left_out = nullptr;
-    for (Node* founder : founders) {
-        if (std::find(members.begin(), members.end(), founder) == members.end()) {
-            left_out = founder;
-            break;
+    EpochId epoch = 1;
+    for (int draw = 0; draw < 5 && left_out == nullptr; ++draw) {
+        members = rotate(members, pool, epoch);
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        epoch = epoch + 1;
+        for (Node* founder : founders) {
+            if (std::find(members.begin(), members.end(), founder) == members.end()) {
+                left_out = founder;
+                break;
+            }
         }
     }
     ASSERT_NE(left_out, nullptr) << "selection kept every founder; the scenario needs one out";
@@ -1223,7 +1230,7 @@ TEST_F(MultiEpochMesh, AMemberLeftOutAtActivationContinuesAsTierTwoAndIsReadmitt
     EXPECT_EQ(left_out->runtime->consensus(), nullptr);
     EXPECT_FALSE(left_out->driver->is_tier1_member());
     ASSERT_NE(left_out->driver->verified_authority(), nullptr);
-    EXPECT_EQ(left_out->driver->verified_authority()->epoch, 2u);
+    EXPECT_EQ(left_out->driver->verified_authority()->epoch, epoch);
     EXPECT_EQ(left_out->driver->verified_authority()->members,
               members.front()->runtime->epochs()->current().tier1_members.members());
 
@@ -1232,7 +1239,7 @@ TEST_F(MultiEpochMesh, AMemberLeftOutAtActivationContinuesAsTierTwoAndIsReadmitt
     EXPECT_EQ(left_out->driver->phase(), DriverPhase::Idle);
     EXPECT_EQ(left_out->runtime->epochs(), nullptr);
     ASSERT_NE(left_out->driver->verified_authority(), nullptr);
-    EXPECT_EQ(left_out->driver->verified_authority()->epoch, 2u);
+    EXPECT_EQ(left_out->driver->verified_authority()->epoch, epoch);
 
     // Next boundary: one member rests, so the pool is exactly the five seats
     // and the plan must name the node that was left out.
@@ -1242,13 +1249,13 @@ TEST_F(MultiEpochMesh, AMemberLeftOutAtActivationContinuesAsTierTwoAndIsReadmitt
     for (Node* member : members) member->driver->on_peer(left_out->id, mesh.now_ms);
     pool = members;
     pool.push_back(left_out);
-    members = rotate(members, pool, 2);
+    members = rotate(members, pool, epoch);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     EXPECT_EQ(ids_of(members), ids_of(pool));
     EXPECT_TRUE(left_out->driver->is_tier1_member());
-    EXPECT_EQ(left_out->driver->current_epoch(), 3u);
+    EXPECT_EQ(left_out->driver->current_epoch(), epoch + 1);
     ASSERT_TRUE(left_out->runtime->authority().key_epoch().has_value());
-    EXPECT_EQ(*left_out->runtime->authority().key_epoch(), 3u);
+    EXPECT_EQ(*left_out->runtime->authority().key_epoch(), epoch + 1);
 }
 
 // A stored epoch that names this node in no role — what an earlier release
