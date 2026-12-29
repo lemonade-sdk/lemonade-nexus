@@ -507,6 +507,34 @@ TEST_F(ServiceIngressMeshTest, AnAllowedRequestReachesTheServiceWithTheTrustedHe
     EXPECT_TRUE(wait_events(1, 300ms).empty()) << "an allowed request is not reported";
 }
 
+TEST_F(ServiceIngressMeshTest, BridgeTokenIsInjectedAndForgedCopiesAreStripped) {
+    ASSERT_TRUE(ingress.set_bridge_token(kVport, "secret-bridge-token-0123456789abcdef").ok);
+    expose();
+    list_peer({"read", "svc:inference"});
+    auto client = client_from_a();
+    const httplib::Headers forged{
+        {"X-Nexus-Bridge-Token", "forged-token"},
+        {"x-nexus-bridge-token", "another-forged"},
+        {"X-Nexus-Peer-Permissions", "admin"}};
+    const auto res = until_answered([&] { return client->Get("/api/v1/models", forged); });
+    ASSERT_TRUE(res) << "no answer through the mesh";
+    EXPECT_EQ(res->status, 200);
+    const auto requests = requests_seen();
+    ASSERT_EQ(requests.size(), 1u);
+    const auto& headers = requests[0].second;
+    EXPECT_EQ(headers.count("X-Nexus-Bridge-Token"), 1u);
+    EXPECT_EQ(header(headers, "X-Nexus-Bridge-Token"), "secret-bridge-token-0123456789abcdef");
+
+    // Clearing the token stops sending the header.
+    ASSERT_TRUE(ingress.set_bridge_token(kVport, "").ok);
+    const auto res2 = client->Get("/api/v1/models", forged);
+    ASSERT_TRUE(res2);
+    EXPECT_EQ(res2->status, 200);
+    const auto requests2 = requests_seen();
+    ASSERT_EQ(requests2.size(), 2u);
+    EXPECT_EQ(requests2[1].second.count("X-Nexus-Bridge-Token"), 0u);
+}
+
 TEST_F(ServiceIngressMeshTest, ADeniedPeerGetsTheRefusalBodyAndOneEvent) {
     expose();
     list_peer({"svc:inference"});
@@ -798,4 +826,17 @@ TEST(SdkCapiServiceIngress, TheRefusalCallbackIsSetAndCleared) {
     EXPECT_EQ(ln_set_ingress_denied_callback(client.c, count_refusal, &calls), LN_OK);
     ASSERT_EQ(ln_mesh_service_set_catalog(client.c, kVport, sample_catalog().dump().c_str()), LN_OK);
     EXPECT_EQ(calls, 0) << "no front end runs before an exposure, so nothing is refused";
+}
+
+TEST(SdkCapiServiceIngress, BridgeTokenIsValidatedAndAccepted) {
+    EXPECT_EQ(ln_mesh_service_set_bridge_token(nullptr, kVport, "tok"), LN_ERR_NULL_ARG);
+    Client client;
+    ASSERT_NE(client.c, nullptr);
+    EXPECT_EQ(ln_mesh_service_set_bridge_token(client.c, kVport, nullptr), LN_ERR_NULL_ARG);
+    EXPECT_EQ(ln_mesh_service_set_bridge_token(client.c, 0, "tok"), LN_ERR_REJECTED);
+    EXPECT_EQ(ln_mesh_service_set_bridge_token(client.c, kVport, "bad\r\ntoken"), LN_ERR_REJECTED);
+    EXPECT_EQ(ln_mesh_service_set_bridge_token(client.c, kVport, "bad token"), LN_ERR_REJECTED);
+    EXPECT_EQ(ln_mesh_service_set_bridge_token(client.c, kVport, std::string(257, 'a').c_str()), LN_ERR_REJECTED);
+    EXPECT_EQ(ln_mesh_service_set_bridge_token(client.c, kVport, "0123456789abcdef"), LN_OK);
+    EXPECT_EQ(ln_mesh_service_set_bridge_token(client.c, kVport, ""), LN_OK);
 }
